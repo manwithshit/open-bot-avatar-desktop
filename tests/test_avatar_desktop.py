@@ -481,6 +481,20 @@ class HookManagement(unittest.TestCase):
         found = manager.discover_t3_hook_paths(self.home)
         self.assertEqual(found, [custom / "hooks.json"])
 
+    def test_t3_link_to_primary_hooks_survives_disconnect(self):
+        primary = self.home / ".gemini/config/hooks.json"
+        primary.parent.mkdir(parents=True, exist_ok=True)
+        original = {"other-observer": {"Stop": []}}
+        primary.write_text(json.dumps(original))
+        link = self.home / ".t3/userdata/providers/antigravity/profile/config/hooks.json"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(primary)
+        manager.install("antigravity", self.home)
+        manager.uninstall("antigravity", self.home)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(link.samefile(primary))
+        self.assertEqual(json.loads(primary.read_text()), original)
+
     def test_foreign_symlink_preserved(self):
         t3_cfg = self.home / ".t3/userdata/providers/antigravity/abc123/config"
         t3_cfg.mkdir(parents=True)

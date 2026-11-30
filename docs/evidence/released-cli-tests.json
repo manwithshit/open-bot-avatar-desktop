@@ -1,0 +1,45 @@
+{
+  "release": "v1.0.1-private.1",
+  "dmg_sha256": "f6f83dc5144dff4d9a6f9e278b6d425c6f9ad70339cb37704293c1ea5e978aa2",
+  "host": "Apple M5",
+  "method": "Each real CLI was given a different random value in a local file. The prompt did not contain the value. Standard output matched the file and counters were read from the downloaded app. Antigravity ran in a separate fresh instance using the workspace hook file.",
+  "agents": {
+    "workbuddy": {
+      "exit_code": 0,
+      "random_fixture_returned": true,
+      "events": 5,
+      "random_fixture_sha256": "01035f34963f15e60b7964e0f1653619c94c36500012bcdfc8ad7c33b881522d"
+    },
+    "claude": {
+      "exit_code": 0,
+      "random_fixture_returned": true,
+      "events": 6,
+      "random_fixture_sha256": "38e9431e0f368d447b3da88ae0c6c6de8b45fbe956754a971d4373e71934040e"
+    },
+    "antigravity": {
+      "exit_code": 0,
+      "random_fixture_returned": true,
+      "events": 6,
+      "random_fixture_sha256": "3357516e22ff21d02ddd6458591e10a9ecbf49748f0b2ea0600e60734ad732be"
+    },
+    "codex": {
+      "exit_code": 0,
+      "random_fixture_returned": true,
+      "events": 6,
+      "random_fixture_sha256": "168b44e5e08216ebfd44db5a275572582e8f4ce5a38ba7b79b35534c8da3af31"
+    }
+  },
+  "coverage": "CLI only; desktop GUI sessions and a fresh macOS installation were not exercised.",
+  "antigravity_setup_trials": [
+    "An environment directory override with the normal login returned the file but recorded zero events.",
+    "An isolated user home lacked an authenticated session.",
+    "The documented workspace .agents/hooks.json using the app-generated hook and existing login returned the file and produced six events."
+  ],
+  "regression": {
+    "upstream_core": 220,
+    "desktop_tests": 45,
+    "same_name_external_hook_preserved": true,
+    "preexisting_t3_symlink_to_global_preserved": true,
+    "prior_timing_failures": "Four process startup timings exceeded the original limits in one pass. The strict suite passed on rerun; thresholds retained."
+  }
+}

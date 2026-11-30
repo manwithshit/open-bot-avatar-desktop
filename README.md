@@ -71,4 +71,17 @@ bash scripts/package-dmg.sh
 
 ## 测试与兼容性
 
-Apple Silicon 版本在 Apple M5 上实测。独立复核从只读 DMG 复制到含空格的目录，推出映像后通过随包运行时启动。通过 220 项上游测试、44 项桌面版测试，实测 24 个造型、拖动、整组缩放、重新加载后恢复外观和四角色 GPU 绘制。四路合成事件均通过安装包自己的 Hook、桥接服务和状态读回。卸载后，同名第三方 Hook 保留。详见[安装与回归记录](docs/evidence/independent-install.json)。
+Apple Silicon 版本在 Apple M5 上实测。独立复核从只读 DMG 复制到含空格的目录，推出映像后通过随包运行时启动。通过 220 项上游测试、45 项桌面版测试，实测 24 个造型、拖动、整组缩放、重新加载后恢复外观和四角色 GPU 绘制。四路合成事件均通过安装包自己的 Hook、桥接服务和状态读回。卸载后，同名第三方 Hook 保留。详见[安装与回归记录](docs/evidence/independent-install.json)。
+
+### 发布件实测的四个 CLI 入口
+
+以下结果来自从 GitHub 下载的 1.0.1 安装副本。每个 CLI 都读取了一份内容不同的随机测试文件，输出与文件逐字匹配，桌宠同时收到了对应事件。
+
+| 工具 | 实际入口 | 本次收到的事件数 |
+| --- | --- | ---: |
+| WorkBuddy | 内置 codebuddy，临时 settings | 5 |
+| Claude Code | CLI，临时 settings | 6 |
+| Codex | CLI，独立测试配置，按 Hook 定义审核后运行 | 6 |
+| Antigravity | agy CLI，临时项目的 `.agents/hooks.json` | 6 |
+
+事件数取决于任务和客户端。上表验证的是命令行入口。原生桌面客户端的日常聊天、Intel Mac 和全新 macOS 系统本轮未验收。Hook 验收中有一次启动耗时超过原测试门槛，保留门槛后复跑通过。安装包采用 ad-hoc 签名，首次启动可能受到 Gatekeeper 限制。[发布件测试记录](docs/evidence/released-cli-tests.json) · [Antigravity 官方 Hook 配置](https://antigravity.google/docs/cli-settings)
