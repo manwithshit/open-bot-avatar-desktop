@@ -8,7 +8,7 @@
 写文档时，WorkBuddy 可能已经停下来等你确认命令。把它连到桌面上的橘猫，等头顶冒出「等你确认」再切回原窗口。一组桌宠可以同时显示四个 AI 工具的活动，空闲的伙伴还会转头看向有消息的那一只。
 
 <p align="center">
-  <a href="https://github.com/manwithshit/open-bot-avatar-desktop/releases/tag/v1.0.1-private.1">下载安装包</a> ·
+  <a href="https://github.com/manwithshit/open-bot-avatar-desktop/releases/tag/v1.0.2-private.1">下载安装包</a> ·
   <a href="#安装与首次连接">首次连接</a> ·
   <a href="#桌面操作">桌面操作</a> ·
   <a href="#测试与兼容性">测试与兼容性</a>
@@ -24,7 +24,10 @@
 
 ## 安装与首次连接
 
-1. 从本仓库的 Releases 下载 Apple Silicon 私测 DMG。双击后，将 **OpenBotAvatar.app** 拖到「应用程序」，推出磁盘映像，再启动 App。终端、Xcode、Node 和 Python 都无需另装。此版本采用 ad-hoc 签名，尚未通过 Apple 公证；macOS 可能会阻止首次打开。
+1. 从本仓库的 Releases 下载 Apple Silicon 私测 DMG。双击 DMG，在安装窗口中把左侧的橘猫图标 **OpenBotAvatar** 拖入右侧的**应用程序**文件夹。等复制完成，推出磁盘映像，再从「应用程序」打开 OpenBotAvatar。终端、Xcode、Node 和 Python 都无需另装。此版本采用 ad-hoc 签名，尚未通过 Apple 公证；macOS 可能会阻止首次打开。
+
+   ![Finder 安装窗口实拍，左侧橘猫 App 通过箭头指向右侧应用程序文件夹](docs/screenshots/05_installer.png)
+
 2. 将鼠标移到宠物上，点 **⚡ 接入**。找到你使用的 AI 工具，点 **连接**。请先在该工具中完成它自己的安装和登录。
 3. 开一个新会话，让 Agent 读取一个无敏感信息的测试文件。Codex 如提示需要信任新增 Hook，请在其官方界面核对命令后批准。
 4. 回到「接入」面板。**已配置**表示挂钩已写入；**已收到 N 次**才表示本次启动收到了事件。如果一直是零，先核对当前会话究竟运行在哪台 Mac、使用哪套配置，再重开该会话。
@@ -59,7 +62,7 @@
 
 ## 从源码构建
 
-在 Apple Silicon Mac 上准备 macOS SDK、Swift 编译器、Node 和 npm。仓库包含前端源码与固定版本的上游渲染器；构建时下载带 SHA-256 校验的 ARM64 Python 运行时。
+在 Apple Silicon Mac 上准备 macOS SDK、Swift 编译器、Node、npm 和 uv（含 uvx，用于生成 Finder 磁盘映像）。仓库包含前端源码与固定版本的上游渲染器；构建时下载带 SHA-256 校验的 ARM64 Python 运行时。
 
 ```sh
 npm ci
@@ -75,7 +78,9 @@ Apple Silicon 版本在 Apple M5 上实测。独立复核从只读 DMG 复制到
 
 ### 发布件实测的四个 CLI 入口
 
-以下结果来自从 GitHub 下载的 1.0.1 安装副本。每个 CLI 都读取了一份内容不同的随机测试文件，输出与文件逐字匹配，桌宠同时收到了对应事件。
+1.0.2 增加了橘猫图标和 Finder 拖放安装窗口。在 macOS 26.5 上实际打开 DMG，确认中文引导可见，右侧文件夹指向 `/Applications`。从映像复制并推出后复测，四角色渲染、拖动、换装、缩放和四路模拟 Hook 通过。桌面测试与渲染测试并行时有 6 项 Hook 耗时或超时断言失败，单独复跑 45 项全过。
+
+以下真实 CLI 结果来自从 GitHub 下载的 1.0.1 安装副本。每个 CLI 都读取了一份内容不同的随机测试文件，输出与文件逐字匹配，桌宠同时收到了对应事件。
 
 | 工具 | 实际入口 | 本次收到的事件数 |
 | --- | --- | ---: |

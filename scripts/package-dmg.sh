@@ -7,11 +7,11 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 
 APP_NAME="OpenBotAvatar"
-VERSION="1.0.1"
+VERSION="1.0.2"
 BUNDLE_ID="dev.openbotavatar.desktop"
 OUT="$ROOT/build/out"
 APP="$OUT/$APP_NAME.app"
-DMG_ROOT="$ROOT/build/dmg-root"
+
 PBS_TARBALL="$ROOT/vendor/downloads/cpython-3.12.12+20251031-aarch64-apple-darwin-install_only_stripped.tar.gz"
 PBS_SHA256="2539a9105e47237aa8caabeed20587778f4acf9c6c4b3fe77f9bc2fd320720d2"
 
@@ -53,6 +53,20 @@ cp "$ROOT/app/web/"* "$APP/Contents/Resources/web/"
 cp "$ROOT/licenses/"* "$APP/Contents/Resources/licenses/"
 cp "$ROOT/upstream/packages/core/LICENSE" "$APP/Contents/Resources/licenses/UPSTREAM-CORE-MIT-LICENSE" 2>/dev/null || true
 
+ART="$STAGE/installer"
+ICONSET="$ART/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for points in 16 32 128 256 512; do
+  for scale in 1 2; do
+    pixels=$((points * scale))
+    suffix=""
+    if [[ "$scale" = 2 ]]; then suffix="@2x"; fi
+    sips -z "$pixels" "$pixels" "$ROOT/assets/installer/AppIcon.png" \
+      --out "$ICONSET/icon_${points}x${points}${suffix}.png" >/dev/null
+  done
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -64,6 +78,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleExecutable</key><string>$APP_NAME</string>
+  <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
@@ -83,29 +98,10 @@ codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
 echo "== 5/6 DMG =="
-rm -rf "$DMG_ROOT"
-mkdir -p "$DMG_ROOT"
-cp -R "$APP" "$DMG_ROOT/"
-ln -s /Applications "$DMG_ROOT/Applications"
-cat > "$DMG_ROOT/安装说明.txt" <<'NOTE'
-桌宠小聚落（Open Bot Avatar Desktop）· 私有测试包
-
-1. 把 OpenBotAvatar.app 拖到 Applications（或任意文件夹，路径含空格也可以）。
-2. 首次打开：右键 → 打开（本包为 ad-hoc 签名、未公证，Gatekeeper 会提示）。
-3. 桌面出现四只桌宠后，鼠标悬停出现控制条：「⚡ 接入」面板可逐个连接/断开
-   WorkBuddy、Claude Code、Codex、Antigravity 的监听 Hook。
-   - Hook 只观察生命周期并上报脱敏状态；不会替你批准任何命令。
-   - 写入前自动备份原配置（*.bak-avatar-日期），只增改自己的条目。
-   - Codex 首次连接后需在其 CLI 里用 /hooks 完成官方审核。
-4. 「全部卸载」移除本应用全部 Hook 与稳定入口，第三方 Hook 原样保留。
-5. 退出：控制条 × 。退出时自动清理端口占用与子进程。
-
-许可：上游渲染器 MIT（Dominik Scholz）；捆绑 CPython 运行时 PSF 许可。
-许可全文见 App 内 Contents/Resources/licenses/。
-NOTE
+swift "$ROOT/scripts/installer-background.swift" "$ART/background.tiff"
 DMG="$OUT/$APP_NAME-$VERSION-arm64-private.dmg"
-rm -f "$DMG"
-hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG" >/dev/null
+uvx --python 3.12 --from dmgbuild==1.6.7 dmgbuild -s "$ROOT/scripts/dmg-settings.py" \
+  -D "app=$APP" -D "assets=$ART" "桌宠小聚落 · 安装" "$DMG"
 hdiutil verify "$DMG" >/dev/null
 
 echo "== 6/6 done =="
