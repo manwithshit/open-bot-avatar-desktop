@@ -390,7 +390,6 @@ body.conn-open #hud {
   left: 16px;
   right: 16px;
   bottom: calc(var(--stage-h) + 6px);
-  height: 212px;
   max-width: 728px;
   margin: 0 auto;
   padding: 10px 12px;
@@ -400,9 +399,8 @@ body.conn-open #hud {
   -webkit-backdrop-filter: blur(18px);
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  gap: 10px;
   pointer-events: auto;
   z-index: 50;
 }
@@ -483,8 +481,6 @@ body.conn-open #hud {
   display: grid;
   grid-template-columns: repeat(8, minmax(0, 1fr));
   gap: 5px;
-  flex: 1;
-  min-height: 0;
 }
 
 .av-cell {

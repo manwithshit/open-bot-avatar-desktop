@@ -8,7 +8,7 @@
 写文档时，WorkBuddy 可能已经停下来等你确认命令。把它连到桌面上的橘猫，等头顶冒出「等你确认」再切回原窗口。一组桌宠可以同时显示四个 AI 工具的活动，空闲的伙伴还会转头看向有消息的那一只。
 
 <p align="center">
-  <a href="https://github.com/manwithshit/open-bot-avatar-desktop/releases">下载安装包</a> ·
+  <a href="https://github.com/manwithshit/open-bot-avatar-desktop/releases/tag/v1.0.1-private.1">下载安装包</a> ·
   <a href="#安装与首次连接">首次连接</a> ·
   <a href="#桌面操作">桌面操作</a> ·
   <a href="#测试与兼容性">测试与兼容性</a>

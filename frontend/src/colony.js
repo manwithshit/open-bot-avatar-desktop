@@ -611,7 +611,7 @@ function setDrawerOpen(open) {
   } else {
     scheduleHideHud();
   }
-  window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open });
+  window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open, panelHeight: drawerEl.offsetHeight });
   collectHitRects(true);
   setTimeout(() => collectHitRects(true), 260);
 }
@@ -649,7 +649,7 @@ function setConnOpen(open, { silent = false } = {}) {
     if (!silent) scheduleHideHud();
   }
   if (!silent) {
-    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: open || drawerOpen });
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: open || drawerOpen, panelHeight: (open ? connEl : drawerEl).offsetHeight });
     collectHitRects(true);
     setTimeout(() => collectHitRects(true), 260);
   }

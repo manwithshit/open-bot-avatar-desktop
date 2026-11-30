@@ -1,7 +1,7 @@
 {
   "mounted_copy_ejected": true,
   "ad_hoc_verified": true,
-  "dmg_sha256": "ec7018b374ad8efc9e843caed73980fdcf0cba10fa46a46b655a7463dddc9c53",
+  "dmg_sha256": "cbe4d7e81c3396784c812822e6b1be2900a689eceed5d417c1a0760c59822452",
   "runtime": "Python 3.12.12",
   "ui": {
     "stage": "packaged",

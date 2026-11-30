@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 
 APP_NAME="OpenBotAvatar"
-VERSION="1.0.0"
+VERSION="1.0.1"
 BUNDLE_ID="dev.openbotavatar.desktop"
 OUT="$ROOT/build/out"
 APP="$OUT/$APP_NAME.app"

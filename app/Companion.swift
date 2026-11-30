@@ -19,6 +19,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     var window: TransparentWindow!
     var page: TransparentWebView!
     private var currentScale: CGFloat = 0.72
+    private var panelHeight: CGFloat = 212
     private var isDrawerOpen = false
     private var hitRects: [NSRect] = []
     private var jsDragging = false
@@ -109,7 +110,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     private func windowSize(for scale: CGFloat, drawerOpen: Bool) -> NSSize {
         let stage = stageSize(for: scale)
         if drawerOpen {
-            return NSSize(width: max(760, stage.width), height: stage.height + 224)
+            return NSSize(width: max(760, stage.width), height: stage.height + panelHeight + 12)
         }
         return stage
     }
@@ -245,6 +246,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         window.delegate = self
         window.contentView = page
 
+        // Test aid: --move-to X,Y pins the window origin (bottom-left coords).
+        if let idx = CommandLine.arguments.firstIndex(of: "--move-to"), idx + 2 < CommandLine.arguments.count,
+           let mx = Double(CommandLine.arguments[idx + 1]), let my = Double(CommandLine.arguments[idx + 2]) {
+            window.setFrameOrigin(NSPoint(x: mx, y: my))
+        }
+
         page.navigationDelegate = self
         page.configuration.userContentController.add(self, name: "hitRects")
         page.configuration.userContentController.add(self, name: "windowAction")
@@ -357,6 +364,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                 currentScale = clampedScale(CGFloat(nextScale))
                 applyWindowSize(animate: animate)
             case "drawer":
+                panelHeight = CGFloat((dict["panelHeight"] as? NSNumber)?.doubleValue ?? 212)
                 isDrawerOpen = (dict["open"] as? Bool) ?? false
                 applyWindowSize(animate: true)
             case "savePrefs":
