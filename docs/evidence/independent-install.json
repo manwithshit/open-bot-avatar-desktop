@@ -1,0 +1,31 @@
+{
+  "mounted_copy_ejected": true,
+  "ad_hoc_verified": true,
+  "dmg_sha256": "ec7018b374ad8efc9e843caed73980fdcf0cba10fa46a46b655a7463dddc9c53",
+  "runtime": "Python 3.12.12",
+  "ui": {
+    "stage": "packaged",
+    "keys": [
+      "workbuddy",
+      "claude",
+      "codex",
+      "antigravity"
+    ],
+    "gallery": 24,
+    "material": "fluffy",
+    "scaled": 56,
+    "saved": true,
+    "drag": true,
+    "errors": []
+  },
+  "isolated_port": true,
+  "four_gpu_native": true,
+  "fixture_events": {
+    "workbuddy": 1,
+    "claude": 1,
+    "codex": 1,
+    "antigravity": 1
+  },
+  "external_same_name_hook_preserved": true,
+  "discovery_removed": true
+}

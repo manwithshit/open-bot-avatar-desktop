@@ -1,0 +1,12 @@
+node_modules/
+build/out/
+build/dmg-root/
+build/runtime-stage/
+vendor/downloads/
+*.tsbuildinfo
+.DS_Store
+__pycache__/
+*.pyc
+dist/
+
+vendor/node-*/

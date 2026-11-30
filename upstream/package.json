@@ -1,0 +1,6 @@
+{
+  "name": "open-bot-avatar-upstream-workspace",
+  "private": true,
+  "type": "module",
+  "comment": "Test workspace so cwd-relative fixtures (gallery/, skills/) resolve like the upstream monorepo root. Dependencies live in the parent node_modules."
+}

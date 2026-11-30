@@ -1,0 +1,624 @@
+"""Regression suite: state machine, privacy projection, hook process behavior,
+HTTP/SSE integration, semantic hook management, port isolation, and cleanup.
+
+Run: python3 -B -m unittest discover -s tests -v
+Uses only the stdlib; the bundled runtime works too:
+  build/out/OpenBotAvatar.app/Contents/Resources/runtime/bin/python3 -B -m unittest discover -s tests -v
+"""
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "app"))
+sys.path.insert(0, str(ROOT / "app" / "hookcore"))
+
+from hookcore.projection import project, AGENTS
+from bridge.bridge import Bridge, server
+from hookcore.rollback import remove
+from hookcore import manager
+from hookcore.manager import build_snippet, is_ours
+
+PROJECTION = str(ROOT / "app" / "hookcore" / "projection.py")
+
+
+def wb_project(raw):
+    msg = project("workbuddy", raw)
+    if msg:
+        return dict(event=msg["event"], session=msg["session_hash"], tool=msg["tool_name"], error=msg["is_error"])
+
+
+class StateMachine(unittest.TestCase):
+    def setUp(self):
+        self.t = 0
+        self.b = Bridge(clock=lambda: self.t, dwell=1.5, done=5, stale=100)
+
+    def post(self, event, session="abcdef123456", tool="", error=False):
+        self.b.put(dict(event=event, session=session, tool=tool, error=error))
+        return self.b.snapshot()["state"]
+
+    def test_full_lifecycle(self):
+        self.assertEqual(self.post("SessionStart"), "idle")
+        self.assertEqual(self.post("UserPromptSubmit"), "thinking")
+        self.assertEqual(self.post("PreToolUse", tool="Read"), "working")
+        self.assertEqual(self.post("PostToolUse", tool="Read"), "working")
+        self.t += 2
+        self.assertEqual(self.b.snapshot()["state"], "thinking")
+        self.assertEqual(self.post("PermissionRequest"), "waiting")
+        self.assertEqual(self.post("PostToolUseFailure"), "blocked")
+        self.assertEqual(self.post("Stop"), "done")
+        self.t += 6
+        self.assertEqual(self.b.snapshot()["state"], "idle")
+
+    def test_late_start(self):
+        self.post("UserPromptSubmit")
+        self.assertEqual(self.post("SessionStart"), "thinking")
+
+    def test_end_keeps_celebration(self):
+        self.post("Stop")
+        self.assertEqual(self.post("SessionEnd"), "done")
+        self.t += 6
+        self.assertEqual(self.b.snapshot()["state"], "idle")
+
+    def test_abandoned_run_expires(self):
+        self.post("PreToolUse")
+        self.t += 101
+        self.assertEqual(self.b.snapshot()["state"], "idle")
+
+    def test_multiple_sessions(self):
+        self.post("PermissionRequest")
+        self.post("Stop", session="000000000001")
+        self.assertEqual(self.b.snapshot()["state"], "waiting")
+        self.assertEqual(self.post("SessionEnd"), "done")
+
+    def test_notice_then_resume(self):
+        self.assertEqual(self.post("Notification"), "waiting")
+        self.assertEqual(self.post("PreToolUse"), "working")
+
+    def test_error_inside_success_event(self):
+        self.assertEqual(self.post("PostToolUse", tool="Bash", error=True), "blocked")
+
+    def test_history_is_bounded(self):
+        for _ in range(50):
+            self.post("UserPromptSubmit")
+        self.assertEqual(len(self.b.snapshot()["events"]), 36)
+
+
+class Privacy(unittest.TestCase):
+    def test_minimal_projection(self):
+        raw = dict(session_id="private-session", hook_event_name="PostToolUse", tool_name="some-sensitive-name",
+                   prompt="private prompt", tool_input={"key": "PRIVATE"},
+                   tool_response={"stdout": "sensitive file", "is_error": True}, env={"fake_secret": "sample"})
+        msg = wb_project(raw)
+        self.assertEqual(set(msg), {"event", "session", "tool", "error"})
+        self.assertEqual(msg["tool"], "Other")
+        self.assertTrue(msg["error"])
+        self.assertNotIn("private", json.dumps(msg))
+        self.assertEqual(len(msg["session"]), 12)
+
+    def test_auth_notifications_ignored(self):
+        self.assertIsNone(wb_project(dict(session_id="x", hook_event_name="Notification", notification_type="auth_success")))
+        self.assertIsNone(wb_project(dict(hook_event_name="SessionStart")))
+
+    def test_permission_notice(self):
+        self.assertEqual(wb_project(dict(session_id="x", hook_event_name="Notification", notification_type="permission_prompt"))["event"], "Notification")
+
+    def test_unknown_event(self):
+        self.assertIsNone(wb_project(dict(session_id="x", hook_event_name="unknown")))
+
+    def test_rollback_preserves_sibling_hook(self):
+        target = {"type": "command", "command": "companion"}
+        other = {"type": "command", "command": "user"}
+        cfg = {"sandbox": {}, "hooks": {"Stop": [{"hooks": [target, other]}]}}
+        remove(cfg, {"hooks": {"Stop": [{"hooks": [target]}]}})
+        self.assertEqual(cfg, {"sandbox": {}, "hooks": {"Stop": [{"hooks": [other]}]}})
+
+
+class HookProcess(unittest.TestCase):
+    def hook(self, data, port):
+        start = time.monotonic()
+        p = subprocess.run([sys.executable, "-B", PROJECTION, "--agent", "workbuddy"],
+                           input=data, capture_output=True, timeout=1.5,
+                           env=dict(os.environ, OPEN_BOT_AVATAR_PORT=str(port)))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+        return time.monotonic() - start
+
+    def test_empty(self):
+        self.assertLess(self.hook(b"", 1), 0.3)
+
+    def test_malformed(self):
+        self.assertLess(self.hook(b"{", 1), 0.3)
+
+    def test_service_closed(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            self.assertLess(self.hook(b'{"session_id":"x","hook_event_name":"Stop"}', port), 0.3)
+
+    def test_unresponsive_service(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.assertLess(self.hook(b'{"session_id":"x","hook_event_name":"Stop"}', listener.getsockname()[1]), 0.45)
+
+
+class HttpIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.s = server(0)
+        cls.loop = threading.Thread(target=cls.s.serve_forever, daemon=True)
+        cls.loop.start()
+        cls.port = cls.s.server_port
+        cls.base = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.shutdown()
+        cls.s.server_close()
+        cls.loop.join()
+
+    def sse(self, last=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        conn.request("GET", "/events", headers={"Last-Event-ID": str(last)} if last else {})
+        self.addCleanup(conn.close)
+        response = conn.getresponse()
+        self.addCleanup(response.close)
+        return response
+
+    def next_event(self, response):
+        while True:
+            line = response.readline()
+            if line.startswith(b"data: "):
+                return json.loads(line[6:])
+
+    def test_sse_hook_private_and_reconnect(self):
+        stream = self.sse()
+        before = self.next_event(stream)["seq"]
+        start = time.monotonic()
+        subprocess.run([sys.executable, "-B", PROJECTION, "--agent", "workbuddy"],
+                       env=dict(os.environ, OPEN_BOT_AVATAR_PORT=str(self.port)),
+                       input=b'{"session_id":"hidden-id","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"text":"NEVER-SAVE"},"env":{"secret":"NEVER-SAVE"},"prompt":"NEVER-SAVE"}',
+                       check=True)
+        snap = self.next_event(stream)
+        elapsed = time.monotonic() - start
+        print(f"Hook process through SSE {elapsed*1000:.1f} ms")
+        self.assertLess(elapsed, 0.5)
+        self.assertGreater(snap["seq"], before)
+        stream.close()
+        self.assertEqual(self.next_event(self.sse(before)), snap)
+        with urlopen(self.base + "/state") as r:
+            self.assertEqual(snap, json.load(r))
+        self.assertNotIn("NEVER-SAVE", json.dumps(snap))
+        self.assertNotIn("hidden-id", json.dumps(snap))
+
+    def test_cross_origin_and_host_rejected(self):
+        for headers in ({"Origin": "https://other.example"}, {"Host": "other.example"}):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port)
+            conn.request("POST", "/hook", "{}", headers)
+            self.assertEqual(conn.getresponse().status, 403)
+            conn.close()
+
+    def test_invalid_payload_rejected(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port)
+        c.request("POST", "/hook", '{"event":"Stop","session":"my text"}', {"Content-Type": "application/json"})
+        self.assertEqual(c.getresponse().status, 400)
+        c.close()
+
+
+class Zoo(unittest.TestCase):
+    def setUp(self):
+        self.t = 0
+        self.bridge = Bridge(clock=lambda: self.t, done=8, stale=30)
+        self.sid = "07d1e3a900ff"
+
+    def emit(self, agent, event, tool="", sid=None):
+        self.bridge.put(dict(agent=agent, event=event, session_hash=sid or self.sid, tool_name=tool))
+
+    def test_same_session_hash_across_engines(self):
+        self.emit("workbuddy", "PermissionRequest", "Bash")
+        self.emit("claude", "PreToolUse", "Read")
+        self.emit("codex", "agent-turn-complete")
+        self.emit("antigravity", "PostToolUse", "Bash")
+        self.bridge.put(dict(agent="antigravity", event="PostToolUse", session_hash=self.sid, tool_name="Bash", is_error=True))
+        snap = self.bridge.snapshot()
+        self.assertEqual(list(snap["agents"].keys()), ["workbuddy", "claude", "codex", "antigravity"])
+        self.assertEqual([v["state"] for v in snap["agents"].values()], ["waiting", "working", "done", "blocked"])
+        self.assertEqual(snap["tool"], "Bash")
+        self.assertEqual([e["event"] for e in snap["events"]], ["PermissionRequest"])
+
+    def test_independent_retirement(self):
+        self.emit("claude", "UserPromptSubmit")
+        self.emit("codex", "Stop")
+        self.t = 9
+        snapshot = self.bridge.snapshot()["agents"]
+        self.assertEqual(snapshot["codex"]["sessions"], 0)
+        self.assertEqual(snapshot["claude"]["state"], "thinking")
+
+    def test_one_engine_cannot_evict_another(self):
+        self.emit("workbuddy", "PreToolUse", "Read")
+        for n in range(131):
+            self.emit("codex", "UserPromptSubmit", sid=f"{n:012x}")
+        snapshot = self.bridge.snapshot()["agents"]
+        self.assertEqual(snapshot["codex"]["sessions"], 128)
+        self.assertEqual(snapshot["workbuddy"]["state"], "working")
+
+    def test_antigravity_lifecycle_and_post_invocation_preserves_state(self):
+        self.emit("antigravity", "SessionStart")
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "idle")
+        self.emit("antigravity", "PreInvocation")
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "thinking")
+        self.emit("antigravity", "PreToolUse", "Bash")
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"], {"state": "working", "tool": "Bash", "sessions": 1})
+        self.emit("antigravity", "PostToolUse", "Bash")
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "working")
+        self.emit("antigravity", "PostInvocation")
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "working")
+        self.t = 2
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "thinking")
+        self.emit("antigravity", "PermissionRequest", "Ask")
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"], {"state": "waiting", "tool": "Ask", "sessions": 1})
+        self.bridge.put(dict(agent="antigravity", event="PostToolUse", session_hash=self.sid, tool_name="Bash", is_error=True))
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "blocked")
+        self.emit("antigravity", "Stop")
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "done")
+        self.t = 11
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "idle")
+        self.bridge.put(dict(agent="antigravity", event="Stop", session_hash=self.sid, tool_name="", is_error=True))
+        self.assertEqual(self.bridge.snapshot()["agents"]["antigravity"]["state"], "blocked")
+
+    def test_engine_boundaries(self):
+        for agent, event in (("doubao", "Stop"), ("qwenwork", "session.error"), ("antigravity", "UserPromptSubmit"), ("claude", "agent-turn-complete")):
+            with self.assertRaises(ValueError):
+                self.emit(agent, event)
+
+    def test_lifecycle_six_fields(self):
+        raw = dict(session_id="private", hook_event_name="PostToolUse", tool_name="Read", tool_input={"file_path": "PRIVATE"},
+                   tool_response={"stdout": "PRIVATE"}, transcript_path="PRIVATE", permission_mode="default")
+        for agent in ("workbuddy", "claude", "codex"):
+            msg = project(agent, raw)
+            self.assertEqual(set(msg), {"agent", "event", "tool_name", "session_hash", "is_error", "ts"})
+            self.assertNotIn("PRIVATE", json.dumps(msg))
+            self.assertEqual(msg["tool_name"], "Read")
+
+    def test_antigravity_projection_and_redaction(self):
+        base = {
+            "conversationId": "secret-conv-123",
+            "workspacePaths": ["/SECRET/path"],
+            "transcriptPath": "/SECRET/transcript.jsonl",
+            "lastUserInput": "SECRET prompt",
+            "modelName": "gemini-pro",
+        }
+        msg = project("antigravity", {**base, "hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "SECRET"}}})
+        self.assertEqual(set(msg), {"agent", "event", "tool_name", "session_hash", "is_error", "ts"})
+        self.assertEqual((msg["agent"], msg["event"], msg["tool_name"], msg["is_error"]), ("antigravity", "PreToolUse", "Bash", False))
+        self.assertNotIn("SECRET", json.dumps(msg))
+        self.assertNotIn("secret-conv-123", json.dumps(msg))
+
+        ask = project("antigravity", {**base, "hookEventName": "PreToolUse", "toolCall": {"name": "ask_question", "args": {}}})
+        self.assertEqual((ask["event"], ask["tool_name"]), ("PermissionRequest", "Ask"))
+
+        browser = project("antigravity", {**base, "hookEventName": "PreToolUse", "toolCall": {"name": "preview_snapshot", "args": {}}})
+        self.assertEqual(browser["tool_name"], "Browser")
+
+        post_err = project("antigravity", {**base, "hookEventName": "PostToolUse", "toolCall": {"name": "run_command"}, "error": "exit status 1"})
+        self.assertTrue(post_err["is_error"])
+
+        stop_ok = project("antigravity", {**base, "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "error": ""})
+        self.assertFalse(stop_ok["is_error"])
+
+        stop_err = project("antigravity", {**base, "hookEventName": "Stop", "terminationReason": "ERROR", "error": ""})
+        self.assertTrue(stop_err["is_error"])
+
+    def test_antigravity_cli_stdout_contract(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            closed_port = s.getsockname()[1]
+        env = dict(os.environ, OPEN_BOT_AVATAR_PORT=str(closed_port))
+        for ev, expected in (("PreToolUse", b'{"decision":"allow"}\n'), ("Stop", b'{"decision":"allow"}\n'),
+                             ("PostToolUse", b"{}\n"), ("PreInvocation", b"{}\n"), ("SessionStart", b"{}\n")):
+            for payload in (b"", b"{bad-json", b'{"conversationId":"c1"}'):
+                p = subprocess.run([sys.executable, "-BS", PROJECTION, "--agent", "antigravity", "--event", ev],
+                                   input=payload, capture_output=True, timeout=1.5, env=env)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, b""))
+
+    def test_antigravity_live_bridge_sse(self):
+        with server(0) as httpd:
+            loop = threading.Thread(target=httpd.serve_forever, daemon=True)
+            loop.start()
+            try:
+                payload = json.dumps({
+                    "conversationId": "conv-live-01",
+                    "hookEventName": "PreToolUse",
+                    "lastUserInput": "NEVER-LEAK",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "NEVER-LEAK"}},
+                }).encode()
+                p = subprocess.run([sys.executable, "-BS", PROJECTION, "--agent", "antigravity", "--event", "PreToolUse"],
+                                   input=payload, capture_output=True, timeout=1.5,
+                                   env=dict(os.environ, OPEN_BOT_AVATAR_PORT=str(httpd.server_port)))
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'{"decision":"allow"}\n', b""))
+                with urlopen(f"http://127.0.0.1:{httpd.server_port}/state", timeout=2) as response:
+                    snap = json.load(response)
+                self.assertEqual(snap["agents"]["antigravity"], {"state": "working", "tool": "Bash", "sessions": 1})
+                self.assertNotIn("NEVER-LEAK", json.dumps(snap))
+            finally:
+                httpd.shutdown()
+                loop.join()
+
+    def test_codex_argv_projection(self):
+        raw = {"thread-id": "private", "type": "agent-turn-complete", "last-assistant-message": "PRIVATE", "input-messages": ["PRIVATE"]}
+        msg = project("codex", raw)
+        self.assertEqual(msg["event"], "agent-turn-complete")
+        self.assertNotIn("PRIVATE", json.dumps(msg))
+        self.assertIsNone(project("claude", raw))
+
+    def test_sse_multi_snapshot(self):
+        with server(0) as httpd:
+            loop = threading.Thread(target=httpd.serve_forever, daemon=True)
+            loop.start()
+            try:
+                httpd.bridge.put(dict(agent="claude", event="PreToolUse", session_hash=self.sid, tool_name="Read"))
+                with urlopen(f"http://127.0.0.1:{httpd.server_port}/events", timeout=2) as response:
+                    response.readline()
+                    snapshot = json.loads(response.readline()[6:])
+                self.assertEqual(snapshot["state"], "idle")
+                self.assertEqual(snapshot["agents"]["claude"]["tool"], "Read")
+            finally:
+                httpd.shutdown()
+                loop.join()
+
+    def test_hook_silent_on_incomplete_pipe(self):
+        proc = subprocess.Popen([sys.executable, "-BS", PROJECTION, "--agent", "claude"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertEqual(proc.wait(timeout=0.5), 0)
+            self.assertEqual(proc.communicate(), (b"", b""))
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+class HookManagement(unittest.TestCase):
+    """Semantic install/status/uninstall against a throwaway HOME."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.support = self.home / "support"
+        os.environ["OPEN_BOT_AVATAR_HOME"] = str(self.support)
+        self.addCleanup(os.environ.pop, "OPEN_BOT_AVATAR_HOME", None)
+        self.helper = str(self.support / "helper" / "avatar-hook")
+        for rel in (".workbuddy", ".claude", ".codex", ".gemini/config"):
+            (self.home / rel).mkdir(parents=True)
+
+    def test_install_backup_idempotent_and_uninstall(self):
+        wb_orig = {"sandbox": {"extraAllowWrite": ["~/.tmp"]}}
+        cl_orig = {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "keep-me"}]}]}}
+        codex_toml = 'notify = ["echo", "keep"]\n'
+        agy_orig = {"custom-hook": {"Stop": [{"type": "command", "command": "keep-agy"}]}}
+        (self.home / ".workbuddy/settings.json").write_text(json.dumps(wb_orig))
+        (self.home / ".claude/settings.json").write_text(json.dumps(cl_orig))
+        (self.home / ".codex/config.toml").write_text(codex_toml)
+        (self.home / ".gemini/config/hooks.json").write_text(json.dumps(agy_orig))
+
+        for agent in AGENTS:
+            manager.install(agent, self.home)
+            manager.install(agent, self.home)  # idempotent
+            self.assertTrue(manager.status(agent, self.home)["installed"], agent)
+        self.assertEqual(len(list((self.home / ".workbuddy").glob("settings.json.bak-avatar-*"))), 1)
+        self.assertEqual((self.home / ".codex/config.toml").read_text(), codex_toml)
+
+        # No duplicated handlers after double install.
+        cl = json.loads((self.home / ".claude/settings.json").read_text())
+        stop_handlers = [h for grp in cl["hooks"]["Stop"] for h in grp["hooks"]]
+        self.assertEqual(sum(1 for h in stop_handlers if is_ours(h, "claude")), 1)
+        self.assertIn({"type": "command", "command": "keep-me"}, stop_handlers)
+
+        for agent in AGENTS:
+            manager.uninstall(agent, self.home)
+            self.assertFalse(manager.status(agent, self.home)["installed"], agent)
+        self.assertEqual(json.loads((self.home / ".workbuddy/settings.json").read_text()), wb_orig)
+        self.assertEqual(json.loads((self.home / ".claude/settings.json").read_text()), cl_orig)
+        self.assertFalse((self.home / ".codex/hooks.json").exists())
+        self.assertEqual(json.loads((self.home / ".gemini/config/hooks.json").read_text()), agy_orig)
+        self.assertEqual((self.home / ".codex/config.toml").read_text(), codex_toml)
+
+    def test_legacy_demo_hooks_never_touched(self):
+        legacy = {"type": "command",
+                  "command": "/usr/bin/python3 -B '/Users/someone/Vault/works/demo/agent_hook.py' --agent claude",
+                  "timeout": 5}
+        third = {"type": "command", "command": "/usr/local/bin/my-own-observer --agent claude"}
+        cfg = {"hooks": {"Stop": [{"hooks": [legacy, third]}]}}
+        path = self.home / ".claude/settings.json"
+        path.write_text(json.dumps(cfg))
+        manager.install("claude", self.home)
+        manager.uninstall("claude", self.home)
+        after = json.loads(path.read_text())
+        self.assertEqual(after["hooks"]["Stop"][0]["hooks"], [legacy, third])
+
+    def test_same_named_external_helper_preserved(self):
+        old_helper = "/Applications/OldLocation.app/helper/avatar-hook"
+        stale = {"type": "command", "command": f'"{old_helper}" --agent codex', "timeout": 3}
+        cfg = {"hooks": {"Stop": [{"hooks": [stale]}]}}
+        path = self.home / ".codex/hooks.json"
+        path.write_text(json.dumps(cfg))
+        manager.install("codex", self.home)
+        after = json.loads(path.read_text())
+        handlers = [h for grp in after["hooks"]["Stop"] for h in grp["hooks"]]
+        self.assertEqual(len(handlers), 2)
+        self.assertIn(stale, handlers)
+        manager.uninstall("codex", self.home)
+        self.assertEqual(json.loads(path.read_text()), cfg)
+
+    def test_t3_discovery_no_hardcoded_hash(self):
+        random_hash = "f" * 64
+        t3_cfg = self.home / f".t3/userdata/providers/antigravity/{random_hash}/config"
+        t3_cfg.mkdir(parents=True)
+        (t3_cfg / "hooks.json").write_text(json.dumps({"other-hook": {"Stop": [{"type": "command", "command": "keep"}]}}))
+        manager.install("antigravity", self.home)
+        merged = json.loads((t3_cfg / "hooks.json").read_text())
+        self.assertIn("open-bot-avatar", merged)
+        self.assertIn("other-hook", merged)
+        self.assertTrue(manager.status("antigravity", self.home)["t3"][0]["exists"])
+        manager.uninstall("antigravity", self.home)
+        after = json.loads((t3_cfg / "hooks.json").read_text())
+        self.assertEqual(after, {"other-hook": {"Stop": [{"type": "command", "command": "keep"}]}})
+
+    def test_t3_dir_override_config(self):
+        custom = self.home / "elsewhere" / "agy-config"
+        custom.mkdir(parents=True)
+        self.support.mkdir(parents=True)
+        (self.support / "config.json").write_text(json.dumps({"t3AntigravityConfigDirs": [str(custom)]}))
+        found = manager.discover_t3_hook_paths(self.home)
+        self.assertEqual(found, [custom / "hooks.json"])
+
+    def test_foreign_symlink_preserved(self):
+        t3_cfg = self.home / ".t3/userdata/providers/antigravity/abc123/config"
+        t3_cfg.mkdir(parents=True)
+        foreign_target = self.home / "foreign.json"
+        foreign_target.write_text("{}")
+        link = t3_cfg / "hooks.json"
+        link.symlink_to(foreign_target)
+        manager.install("antigravity", self.home)
+        self.assertTrue(link.is_symlink())
+        manager.uninstall("antigravity", self.home)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), str(foreign_target))
+
+    def test_malformed_existing_config_raises_not_overwrites(self):
+        path = self.home / ".claude/settings.json"
+        path.write_text("{ not json")
+        with self.assertRaises(ValueError):
+            manager.install("claude", self.home)
+        self.assertEqual(path.read_text(), "{ not json")
+
+    def test_rollback_each_generated_snippet(self):
+        for agent in ("workbuddy", "claude", "codex"):
+            snippet = build_snippet(agent, self.helper)
+            cfg = json.loads(json.dumps(snippet))
+            sibling = {"type": "command", "command": "some-other-hook"}
+            cfg["hooks"]["Stop"][0]["hooks"].append(sibling)
+            remove(cfg, snippet)
+            self.assertEqual(cfg, {"hooks": {"Stop": [{"hooks": [sibling]}]}})
+        agy_snippet = build_snippet("antigravity", self.helper)
+        agy_cfg = json.loads(json.dumps(agy_snippet))
+        agy_cfg["user-linter"] = {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "lint"}]}]}
+        remove(agy_cfg, agy_snippet)
+        self.assertEqual(agy_cfg, {"user-linter": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "lint"}]}]}})
+
+
+class PortIsolation(unittest.TestCase):
+    def test_conflicting_port_falls_back_to_isolated_port(self):
+        with socket.socket() as squatter:
+            squatter.bind(("127.0.0.1", 0))
+            squatter.listen()
+            taken = squatter.getsockname()[1]
+            httpd = server(taken)
+            try:
+                self.assertNotEqual(httpd.server_port, taken)
+                self.assertGreater(httpd.server_port, 0)
+            finally:
+                httpd.server_close()
+
+    def test_port_file_roundtrip_and_hook_resolution(self):
+        from hookcore.projection import resolve_port, support_dir, PORT_FILE_NAME
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["OPEN_BOT_AVATAR_HOME"] = tmp
+            try:
+                os.environ.pop("OPEN_BOT_AVATAR_PORT", None)
+                self.assertIsNone(resolve_port())  # default when app not running
+                Path(tmp, PORT_FILE_NAME).write_text(json.dumps({"port": 45123, "pid": 1}))
+                self.assertEqual(resolve_port(), 45123)
+                Path(tmp, PORT_FILE_NAME).write_text("{bad")
+                self.assertIsNone(resolve_port())
+            finally:
+                os.environ.pop("OPEN_BOT_AVATAR_HOME", None)
+
+
+class AdminApi(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        os.environ["OPEN_BOT_AVATAR_HOME"] = str(self.home / "support")
+        self.addCleanup(os.environ.pop, "OPEN_BOT_AVATAR_HOME", None)
+        for rel in (".workbuddy", ".claude", ".codex", ".gemini/config"):
+            (self.home / rel).mkdir(parents=True)
+        # manager uses Path.home(); point HOME at the sandbox for this test.
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", self._old_home) if self._old_home else os.environ.pop("HOME", None))
+        self.httpd = server(0)
+        self.loop = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.loop.start()
+        self.port = self.httpd.server_port
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.loop.join()
+
+    def admin(self, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        if body is None:
+            conn.request("GET", path)
+        else:
+            conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        res = conn.getresponse()
+        data = json.loads(res.read())
+        conn.close()
+        return res.status, data
+
+    def test_connect_status_disconnect_cycle(self):
+        code, status = self.admin("/admin/status")
+        self.assertEqual(code, 200)
+        self.assertFalse(status["claude"]["configured"]["installed"])
+        self.assertEqual(status["claude"]["events_received"], 0)
+
+        code, out = self.admin("/admin/connect", {"agent": "claude"})
+        self.assertEqual(code, 200)
+        self.assertTrue((self.home / "support/helper/avatar-hook").exists())
+
+        code, status = self.admin("/admin/status")
+        self.assertTrue(status["claude"]["configured"]["installed"])
+        # Configured but no events yet: the two must be distinguishable.
+        self.assertEqual(status["claude"]["events_received"], 0)
+        self.assertIsNone(status["claude"]["last_event_ts"])
+
+        # Simulate one real wire event, then status must show receipt.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        conn.request("POST", "/hook", json.dumps(dict(agent="claude", event="PreToolUse", session_hash="a" * 12, tool_name="Read")),
+                     {"Content-Type": "application/json"})
+        self.assertEqual(conn.getresponse().status, 204)
+        conn.close()
+        code, status = self.admin("/admin/status")
+        self.assertEqual(status["claude"]["events_received"], 1)
+        self.assertIsNotNone(status["claude"]["last_event_age_ms"])
+
+        code, out = self.admin("/admin/disconnect", {"agent": "claude"})
+        self.assertEqual(code, 200)
+        code, status = self.admin("/admin/status")
+        self.assertFalse(status["claude"]["configured"]["installed"])
+        # Receipt history survives disconnect (it is runtime truth, not config).
+        self.assertEqual(status["claude"]["events_received"], 1)
+
+    def test_uninstall_all_removes_helper(self):
+        self.admin("/admin/connect", {"agent": "codex"})
+        self.assertTrue((self.home / "support/helper/avatar-hook").exists())
+        code, out = self.admin("/admin/uninstall", {})
+        self.assertEqual(code, 200)
+        self.assertFalse((self.home / "support/helper/avatar-hook").exists())
+        self.assertFalse((self.home / ".codex/hooks.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,319 @@
+"""Local, in-memory desktop avatar bridge.
+
+Runs from the bundled relocatable Python runtime; no system Python needed.
+- Listens on loopback only. Preferred port 49731; if another service (e.g. the
+  legacy demo) already owns it, we bind an isolated ephemeral port instead and
+  publish the actual port to the support dir so our hooks always find us.
+- Admin endpoints let the in-app panel connect/disconnect each agent's neutral
+  observer hooks, inspect configured-vs-receiving status, and uninstall.
+- On exit (SIGTERM/SIGINT or parent death) the port file is removed.
+"""
+import argparse
+import atexit
+import json
+import mimetypes
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from hookcore.projection import AGENTS, EVENTS, TOOLS, DEFAULT_PORT, support_dir, PORT_FILE_NAME
+from hookcore import manager
+from hookcore.provision import ensure_helper, remove_helper
+
+WEB = Path(__file__).resolve().parent.parent / "web"
+RANK = dict(idle=0, done=1, thinking=2, working=3, blocked=4, waiting=5)
+
+
+class Bridge:
+    def __init__(self, clock=time.monotonic, dwell=1.8, done=8, stale=300):
+        self.clock, self.dwell, self.done, self.stale = clock, dwell, done, stale
+        self.changed = threading.Condition()
+        self.sessions = {}
+        self.legacy_events = deque(maxlen=36)
+        self.seq = 0
+        self.activity = {agent: {"count": 0, "last_ts": None} for agent in AGENTS}
+
+    def _advance(self):
+        now = self.clock()
+        expired = []
+        for sid, item in self.sessions.items():
+            if now >= item["expires"]:
+                expired.append(sid)
+            elif item["pending"] and now >= item["hold"]:
+                item.update(state="thinking", tool="", pending=False)
+                self.seq += 1
+        for sid in expired:
+            del self.sessions[sid]
+            self.seq += 1
+
+    def _snapshot(self):
+        self._advance()
+        agents = {}
+        for agent in AGENTS:
+            active = [item for (owner, _), item in self.sessions.items() if owner == agent]
+            item = max(active, key=lambda x: (RANK[x["state"]], x["order"]), default={})
+            agents[agent] = dict(state=item.get("state", "idle"), tool=item.get("tool", ""), sessions=len(active))
+        history = [dict(seq=e["seq"], timestamp=e["ts"]/1000, session=e["session_hash"],
+                        event=e["event"], tool=e["tool_name"], error=e["is_error"])
+                   for e in self.legacy_events]
+        return dict(seq=self.seq, state=agents["workbuddy"]["state"], tool=agents["workbuddy"]["tool"],
+                    events=history, agents=agents)
+
+    def snapshot(self, after=None):
+        with self.changed:
+            if self.seq == after:
+                self.changed.wait(0.12)
+            return self._snapshot()
+
+    def put(self, data):
+        import re
+        agent = data.get("agent", "workbuddy")
+        event, sid = data.get("event"), data.get("session_hash", data.get("session"))
+        allowed = EVENTS - {"PreInvocation", "PostInvocation"}
+        if agent == "codex":
+            allowed = allowed | {"agent-turn-complete"}
+        elif agent == "antigravity":
+            allowed = {"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "PostInvocation", "PermissionRequest", "Stop"}
+        if agent not in AGENTS or event not in allowed or not isinstance(sid, str) or not re.fullmatch("[a-f0-9]{12}", sid):
+            raise ValueError("invalid hook")
+        tool = data.get("tool_name", data.get("tool", ""))
+        tool = tool if tool in TOOLS else ("Other" if tool else "")
+        error = data.get("is_error", data.get("error")) is True or event in ("PostToolUseFailure", "StopFailure")
+        with self.changed:
+            self._advance()
+            now = self.clock()
+            key = (agent, sid)
+            if key not in self.sessions:
+                owned = [k for k in self.sessions if k[0] == agent]
+                if len(owned) >= 128:
+                    del self.sessions[min(owned, key=lambda k: self.sessions[k]["order"])]
+            item = self.sessions.setdefault(key, dict(state="idle", tool="", hold=0, pending=False, order=0, expires=now+self.stale))
+            self.seq += 1
+            act = self.activity[agent]
+            act["count"] += 1
+            act["last_ts"] = int(time.time() * 1000)
+            if agent == "workbuddy":
+                self.legacy_events.append(dict(seq=self.seq, ts=int(time.time()*1000), session_hash=sid,
+                                               event=event, tool_name=tool, is_error=error))
+            if event == "PostInvocation" and not error:
+                item["expires"] = now + self.stale
+            elif event != "SessionStart":
+                item.update(order=self.seq, pending=False, expires=now+self.stale)
+                if error:
+                    item.update(state="blocked", tool=tool)
+                elif event == "PreToolUse":
+                    item.update(state="working", tool=tool, hold=now+self.dwell)
+                elif event == "PostToolUse" and item["state"] == "working" and now < item["hold"]:
+                    item["pending"] = True
+                elif event in ("PostToolUse", "UserPromptSubmit", "PreInvocation"):
+                    item.update(state="thinking", tool="")
+                elif event in ("PermissionRequest", "Notification"):
+                    item.update(state="waiting", tool=tool or item["tool"])
+                elif event in ("Stop", "agent-turn-complete"):
+                    item.update(state="done", tool="", expires=now+self.done)
+                elif event == "SessionEnd" and item["state"] == "done":
+                    item["expires"] = now+self.done
+                else:
+                    del self.sessions[key]
+            self.changed.notify_all()
+
+
+ADMIN_LOCK = threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def local_request(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        return self.headers.get("Host") == host and self.headers.get("Origin", "http://"+host) == "http://"+host
+
+    def reply(self, code, body=b"", mime="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _read_json_body(self):
+        n = int(self.headers["Content-Length"])
+        if not 0 < n <= 4096 or self.headers.get_content_type() != "application/json":
+            raise ValueError("bad body")
+        self.connection.settimeout(2)
+        data = json.loads(self.rfile.read(n))
+        if not isinstance(data, dict):
+            raise ValueError("bad body")
+        return data
+
+    def do_POST(self):
+        if not self.local_request():
+            return self.reply(403)
+        if self.path == "/hook":
+            try:
+                n = int(self.headers["Content-Length"])
+                if not 0 < n <= 1024 or self.headers.get_content_type() != "application/json":
+                    return self.reply(400)
+                self.connection.settimeout(1)
+                self.server.bridge.put(json.loads(self.rfile.read(n)))
+            except (ValueError, TypeError, AttributeError, OSError):
+                return self.reply(400)
+            return self.reply(204)
+        if self.path in ("/admin/connect", "/admin/disconnect", "/admin/uninstall"):
+            try:
+                data = self._read_json_body()
+            except (ValueError, TypeError, OSError):
+                return self.reply(400)
+            try:
+                with ADMIN_LOCK:
+                    if self.path == "/admin/uninstall":
+                        out = {agent: manager.uninstall(agent) for agent in AGENTS}
+                        remove_helper()
+                        return self.reply(200, json.dumps(out).encode())
+                    agent = data.get("agent")
+                    if agent not in AGENTS:
+                        return self.reply(400)
+                    if self.path == "/admin/connect":
+                        ensure_helper()
+                        out = manager.install(agent)
+                    else:
+                        out = manager.uninstall(agent)
+            except Exception as exc:
+                return self.reply(500, json.dumps({"error": str(exc)}).encode())
+            return self.reply(200, json.dumps(out).encode())
+        return self.reply(404)
+
+    def do_GET(self):
+        if not self.local_request():
+            return self.reply(403)
+        path = urlsplit(self.path).path
+        if path == "/state":
+            return self.reply(200, json.dumps(self.server.bridge.snapshot()).encode())
+        if path == "/admin/status":
+            try:
+                configured = manager.status_all()
+            except Exception as exc:
+                return self.reply(500, json.dumps({"error": str(exc)}).encode())
+            now_ms = int(time.time() * 1000)
+            out = {}
+            for agent in AGENTS:
+                act = self.server.bridge.activity[agent]
+                out[agent] = {
+                    "configured": configured.get(agent, {}),
+                    "events_received": act["count"],
+                    "last_event_ts": act["last_ts"],
+                    "last_event_age_ms": (now_ms - act["last_ts"]) if act["last_ts"] else None,
+                }
+            return self.reply(200, json.dumps(out).encode())
+        if path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            seq, heartbeat = None, time.monotonic()
+            try:
+                while True:
+                    snap = self.server.bridge.snapshot(seq)
+                    if snap["seq"] != seq:
+                        seq = snap["seq"]
+                        self.wfile.write(f"id: {seq}\ndata: {json.dumps(snap)}\n\n".encode())
+                    elif time.monotonic()-heartbeat > 8:
+                        self.wfile.write(b": keepalive\n\n")
+                        heartbeat = time.monotonic()
+                    self.wfile.flush()
+            except OSError:
+                return
+        name = path.lstrip("/") or "index.html"
+        if name not in {"index.html", "avatar.js", "style.css"}:
+            return self.reply(404)
+        file = WEB / name
+        try:
+            body = file.read_bytes()
+        except OSError:
+            return self.reply(404)
+        self.reply(200, body, mimetypes.guess_type(str(file))[0] or "text/plain")
+
+
+def publish_port_file(port):
+    directory = support_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / PORT_FILE_NAME
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"port": port, "pid": os.getpid()}))
+    os.replace(tmp, target)
+    return target
+
+
+def remove_port_file():
+    try:
+        target = support_dir() / PORT_FILE_NAME
+        if json.loads(target.read_bytes()).get("pid") == os.getpid():
+            target.unlink()
+    except OSError:
+        pass
+
+
+def server(port):
+    """Bind the preferred port, or fall back to an isolated ephemeral port."""
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        if port == 0:
+            raise
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.bridge = Bridge()
+    return httpd
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--no-port-file", action="store_true")
+    args = parser.parse_args()
+    httpd = server(args.port)
+    port = httpd.server_port
+    if not args.no_port_file:
+        publish_port_file(port)
+        if (support_dir() / "helper" / "avatar-hook").is_file():
+            ensure_helper()
+        atexit.register(remove_port_file)
+
+    parent = os.getppid()
+
+    def watch_parent():
+        while True:
+            time.sleep(1.0)
+            if os.getppid() != parent:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    def on_signal(signum, frame):
+        if not args.no_port_file:
+            remove_port_file()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    threading.Thread(target=watch_parent, daemon=True).start()
+    print(port, flush=True)
+    try:
+        httpd.serve_forever()
+    finally:
+        if not args.no_port_file:
+            remove_port_file()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

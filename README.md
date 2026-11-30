@@ -1,0 +1,74 @@
+<p align="center">
+  <img src="./assets/readme/hero-portfolio.webp" width="100%" alt="桌宠小聚落 — 在桌面看见 AI 的工作状态">
+</p>
+<p align="center"><sub>封面为 AI 绘制的功能示意，实际界面请看下方真实截图。</sub></p>
+
+# 桌宠小聚落 · Open Bot Avatar Desktop
+
+写文档时，WorkBuddy 可能已经停下来等你确认命令。把它连到桌面上的橘猫，等头顶冒出「等你确认」再切回原窗口。一组桌宠可以同时显示四个 AI 工具的活动，空闲的伙伴还会转头看向有消息的那一只。
+
+<p align="center">
+  <a href="https://github.com/manwithshit/open-bot-avatar-desktop/releases">下载安装包</a> ·
+  <a href="#安装与首次连接">首次连接</a> ·
+  <a href="#桌面操作">桌面操作</a> ·
+  <a href="#测试与兼容性">测试与兼容性</a>
+</p>
+
+## 真实界面
+
+下面是 M5 上的实际窗口。透明区会透出使用者当前的桌面。
+
+![从已推出磁盘映像的安装副本启动，四只角色在一个透明窗口中](docs/screenshots/desktop-colony.png)
+
+![安装包内的换装面板，展示四个 Agent、造型列表、三种材质和调色板](docs/screenshots/02_costume_drawer.png)
+
+## 安装与首次连接
+
+1. 从本仓库的 Releases 下载 Apple Silicon 私测 DMG。双击后，将 **OpenBotAvatar.app** 拖到「应用程序」，推出磁盘映像，再启动 App。终端、Xcode、Node 和 Python 都无需另装。此版本采用 ad-hoc 签名，尚未通过 Apple 公证；macOS 可能会阻止首次打开。
+2. 将鼠标移到宠物上，点 **⚡ 接入**。找到你使用的 AI 工具，点 **连接**。请先在该工具中完成它自己的安装和登录。
+3. 开一个新会话，让 Agent 读取一个无敏感信息的测试文件。Codex 如提示需要信任新增 Hook，请在其官方界面核对命令后批准。
+4. 回到「接入」面板。**已配置**表示挂钩已写入；**已收到 N 次**才表示本次启动收到了事件。如果一直是零，先核对当前会话究竟运行在哪台 Mac、使用哪套配置，再重开该会话。
+
+![接入面板分别显示四个工具的配置状态和事件计数](docs/screenshots/03_connection_panel.png)
+
+## 桌面操作
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 看是谁在等你 | 看宠物脚下的 Agent 名字和头顶的气泡，回到对应工具查看请求、决定是否授权。 |
+| 给文档让出空间 | 把鼠标移到一只宠物上，拖「大小」滑块，整组同步缩放。右下角的缩放手柄也能横向拖动。 |
+| 移动位置 | 拖宠物可调整它与同伴的相对位置；拖控制条上的移动手柄可移动整组。 |
+| 换造型 | 双击宠物打开换装面板。从 24 款造型中选一个，再选毛绒、玻璃或扁平材质和颜色。名字对应的 Agent 保持原绑定。 |
+| 切换队形 | 在悬停控制条点「聚拢」或「散开」。 |
+| 暂时退出 | 点悬停控制条上的 ×。下次从「应用程序」启动。 |
+
+默认橘猫对应 WorkBuddy，玻璃幽灵对应 Claude Code，薄荷色小狗对应 Codex，蓝色玻璃火箭对应 Antigravity。「本轮结束」表示收到了回合结束事件，工作结果仍需回到对应工具确认。
+
+## 连接、隐私与卸载
+
+接入采用各工具的本机事件 Hook。接收器把输入投影为六个字段，再经本机回环连接送到桌宠：Agent、事件名、工具类别、会话标识哈希、错误标记和时间。窗口用这些字段显示最近状态；授权和检查工作结果仍在原工具中进行。
+
+| 工具 | 默认配置文件 |
+| --- | --- |
+| WorkBuddy | `~/.workbuddy/settings.json` |
+| Claude Code | `~/.claude/settings.json` |
+| Codex | `~/.codex/hooks.json` |
+| Antigravity | `~/.gemini/config/hooks.json`，以及检测到的 T3 Antigravity 配置目录 |
+
+首次变更前，接入器会为已有的普通配置文件保留一份同目录备份。只想暂停一个工具，点它旁边的「断开」。要移除全部接入，点「全部卸载」并再次确认，再退出 App、将 App 移至废纸篓。旧配置备份由用户自行保留。
+
+## 从源码构建
+
+在 Apple Silicon Mac 上准备 macOS SDK、Swift 编译器、Node 和 npm。仓库包含前端源码与固定版本的上游渲染器；构建时下载带 SHA-256 校验的 ARM64 Python 运行时。
+
+```sh
+npm ci
+npm run fetch:runtime
+bash scripts/package-dmg.sh
+```
+
+输出位于 `build/out/`。渲染器与角色定义源自 [Dominik Scholz 的 open-bot-avatar](https://github.com/DominikScholz/open-bot-avatar/tree/e10afe49d46da8ffcc6545f5d6e8ba1de4ea8c5d)，遵循 [上游 MIT 许可](licenses/UPSTREAM-MIT-LICENSE)。桌面版新增透明窗口、四个 Agent 的事件接入、共同视线、布局与换装偏好，以及私测安装包。
+
+## 测试与兼容性
+
+Apple Silicon 版本在 Apple M5 上实测。独立复核从只读 DMG 复制到含空格的目录，推出映像后通过随包运行时启动。通过 220 项上游测试、44 项桌面版测试，实测 24 个造型、拖动、整组缩放、重新加载后恢复外观和四角色 GPU 绘制。四路合成事件均通过安装包自己的 Hook、桥接服务和状态读回。卸载后，同名第三方 Hook 保留。详见[安装与回归记录](docs/evidence/independent-install.json)。

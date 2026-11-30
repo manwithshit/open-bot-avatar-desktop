@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>桌宠小聚落</title>
+  <script>
+    if (window.__NATIVE_TRANSPARENT__) {
+      document.documentElement.classList.add('native-transparent');
+    }
+  </script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main id="stage" aria-label="桌面桌宠舞台">
+    <aside id="drawer" hidden aria-label="角色与外观换装面板">
+      <div class="drawer-head">
+        <div id="agent-tabs" role="tablist" aria-label="选择要换装的 AI 伙伴"></div>
+        <div class="drawer-actions">
+          <button type="button" id="reset-all" class="pill-btn">恢复默认</button>
+          <button type="button" id="close-drawer" class="pill-btn" aria-label="关闭换装面板">收起</button>
+        </div>
+      </div>
+      <div id="avatar-grid" role="listbox" aria-label="24 款角色造型总览"></div>
+      <div class="drawer-foot">
+        <div id="material-group" role="group" aria-label="选择材质">
+          <button type="button" data-mat="fluffy">毛绒</button>
+          <button type="button" data-mat="glass">玻璃</button>
+          <button type="button" data-mat="flat">扁平</button>
+        </div>
+        <div id="palette-group" role="group" aria-label="选择颜色"></div>
+      </div>
+    </aside>
+
+    <aside id="conn-panel" hidden aria-label="Agent 接入面板">
+      <div class="drawer-head">
+        <strong class="conn-title">接入 AI Agent</strong>
+        <div class="drawer-actions">
+          <button type="button" id="conn-uninstall" class="pill-btn">全部卸载</button>
+          <button type="button" id="close-conn" class="pill-btn" aria-label="关闭接入面板">收起</button>
+        </div>
+      </div>
+      <div id="conn-list"></div>
+      <p id="conn-note" class="conn-note"></p>
+    </aside>
+
+    <section id="colony" aria-label="多 Agent 自由小聚落"></section>
+
+    <button type="button" id="resize-handle" title="按住左右拉动统一缩放四只桌宠" aria-label="拉动缩放整体大小">⤢</button>
+
+    <nav id="hud" aria-label="悬浮控制条">
+      <button type="button" id="drag-group" title="按住拖动整组位置">⋮⋮</button>
+      <label class="scale-control" title="左右拖动统一调节四只桌宠大小">
+        <span class="scale-icon">大小</span>
+        <input type="range" id="scale-slider" min="45" max="125" step="1" value="72" aria-label="整体大小">
+        <output id="scale-val">72%</output>
+      </label>
+      <button type="button" id="toggle-drawer" aria-expanded="false">✦ 换装</button>
+      <button type="button" id="toggle-conn" aria-expanded="false">⚡ 接入</button>
+      <button type="button" id="toggle-formation">↺ 聚拢</button>
+      <span id="link" data-up="false" title="本地桥接状态"><i></i><em>连接中</em></span>
+      <button type="button" id="close-app" title="关闭桌宠">×</button>
+    </nav>
+  </main>
+  <script defer src="/avatar.js"></script>
+</body>
+</html>

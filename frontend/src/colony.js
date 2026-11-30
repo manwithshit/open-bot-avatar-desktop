@@ -1,0 +1,1047 @@
+import { examples } from '../../upstream/packages/core/src/examples.ts';
+import { renderAvatarSvg } from '../../upstream/packages/core/src/render.ts';
+import { stateDefinition } from '../../upstream/packages/core/src/motion.ts';
+import { mountAvatar } from '../../upstream/packages/core/src/dom/index.ts';
+import { setPointer } from '../../upstream/packages/core/src/dom/clock.ts';
+import { fluffy } from '../../upstream/packages/core/src/dom/materials/fluffy.ts';
+import { glass } from '../../upstream/packages/core/src/dom/materials/glass.ts';
+import DEFAULT_COLORS from '../../upstream/gallery/colors.json';
+
+import book from '../../upstream/gallery/book.json';
+import brain from '../../upstream/gallery/brain.json';
+import bull from '../../upstream/gallery/bull.json';
+import bunny from '../../upstream/gallery/bunny.json';
+import camera from '../../upstream/gallery/camera.json';
+import cat from '../../upstream/gallery/cat.json';
+import cloud from '../../upstream/gallery/cloud.json';
+import egg from '../../upstream/gallery/egg.json';
+import ghost from '../../upstream/gallery/ghost.json';
+import magnifier from '../../upstream/gallery/magnifier.json';
+import paintBrush from '../../upstream/gallery/paint-brush.json';
+import palette from '../../upstream/gallery/palette.json';
+import rocket from '../../upstream/gallery/rocket.json';
+import shield from '../../upstream/gallery/shield.json';
+import star from '../../upstream/gallery/star.json';
+import witchHat from '../../upstream/gallery/witch-hat.json';
+
+const dog = {
+  version: 1,
+  id: 'dog',
+  name: 'Dog',
+  body: {
+    path: 'M26 29C31 17 40 15 50 15C60 15 70 18 75 29C81 27 88 33 90 47C93 62 87 67 82 63L74 52C74 64 68 68 63 69C69 76 70 86 62 88H38C29 88 30 76 37 68C30 65 26 60 26 52L18 63C11 68 7 60 10 46C13 32 18 25 26 29Z',
+  },
+  eyes: { x: 50, y: 40, spacing: 17, scale: 1.1 },
+};
+
+const AVATAR_LABELS = {
+  cat: '猫咪',
+  dog: '小狗',
+  ghost: '幽灵',
+  rocket: '火箭',
+  shield: '盾牌',
+  bunny: '兔子',
+  bull: '小牛',
+  brain: '大脑',
+  cloud: '云朵',
+  egg: '鸡蛋',
+  star: '星星',
+  'witch-hat': '女巫帽',
+  controller: '手柄',
+  barbell: '哑铃',
+  mug: '马克杯',
+  lightbulb: '灯泡',
+  chat: '气泡',
+  sprout: '嫩芽',
+  'watering-can': '水壶',
+  book: '书本',
+  camera: '相机',
+  magnifier: '放大镜',
+  'paint-brush': '画笔',
+  palette: '调色盘',
+};
+
+const GALLERY_DEFS = [
+  cat, dog, ghost, rocket, shield, bunny, bull, brain,
+  cloud, egg, star, witchHat, book, camera, magnifier, paintBrush,
+  palette, ...examples,
+];
+
+const DEFS = Object.fromEntries(GALLERY_DEFS.map((d) => [d.id, d]));
+const AVATAR_COLORS = { ...DEFAULT_COLORS, dog: '#8ee0b6' };
+const MATERIALS = { fluffy, glass, flat: 'flat' };
+const PALETTE = [
+  '#f4f4f4', '#a8693f', '#f2384b', '#ff6a1a', '#f8a01c',
+  '#1fbf68', '#14b3a5', '#1f7cf2', '#8b5cf6', '#ec4899', '#7a7a7a',
+];
+
+const STATE_META = {
+  idle: ['待机中', '#d2cddb'],
+  thinking: ['思考中', '#dfbfff'],
+  working: ['工作中', '#9fd9ff'],
+  waiting: ['等你确认', '#ffdc92'],
+  blocked: ['遇到问题', '#ff9d90'],
+  done: ['本轮结束', '#a3e5c2'],
+};
+
+const TOOL_TEXT = {
+  Read: '读文件 · Read',
+  Bash: '跑命令 · Bash',
+  Edit: '改代码 · Edit',
+  Write: '写文件 · Write',
+  Grep: '搜代码 · Grep',
+  Glob: '找文件 · Glob',
+  WebSearch: '搜网页 · Search',
+  WebFetch: '抓网页 · Fetch',
+  Agent: '派子任务 · Agent',
+  Ask: '等你回答 · Ask',
+  Browser: '操作浏览器',
+};
+
+const FORMATIONS = {
+  huddle: {
+    workbuddy: { x: 96, y: 110 },
+    claude: { x: 242, y: 90 },
+    codex: { x: 392, y: 94 },
+    antigravity: { x: 536, y: 108 },
+  },
+  cluster: {
+    workbuddy: { x: 158, y: 112 },
+    claude: { x: 256, y: 86 },
+    codex: { x: 356, y: 88 },
+    antigravity: { x: 454, y: 112 },
+  },
+};
+
+const DEFAULT_ROSTER = [
+  { key: 'workbuddy', label: 'WorkBuddy', defId: 'cat', mat: 'fluffy', color: '#fc965a' },
+  { key: 'claude', label: 'Claude Code', defId: 'ghost', mat: 'glass', color: '#b392ff' },
+  { key: 'codex', label: 'Codex', defId: 'dog', mat: 'fluffy', color: '#8ee0b6' },
+  { key: 'antigravity', label: 'Antigravity', defId: 'rocket', mat: 'glass', color: '#78caff' },
+];
+
+const DOCK_POSES = Object.fromEntries(
+  ['thinking', 'blocked'].map((state) => [
+    state,
+    {
+      id: 'colony-' + state,
+      pose(ctx) {
+        const p = stateDefinition(state).pose(ctx);
+        return { ...p, marks: [], ...(state === 'blocked' ? { roll: -8, gazeY: -0.35 } : {}) };
+      },
+    },
+  ]),
+);
+
+const CHATTER_ICONS = ['···', '✨', '👀', '☕️'];
+
+const el = (id) => document.getElementById(id);
+const colonyEl = el('colony');
+const drawerEl = el('drawer');
+const connEl = el('conn-panel');
+const hudEl = el('hud');
+const linkEl = el('link');
+const resizeHandleEl = el('resize-handle');
+const scaleSliderEl = el('scale-slider');
+const scaleValEl = el('scale-val');
+
+const DEFAULT_SCALE = 0.72;
+const MIN_SCALE = 0.45;
+const MAX_SCALE = 1.25;
+const BASE_W = 760;
+const BASE_H = 320;
+const BASE_SPRITE_W = 148;
+const MIN_X = 6;
+const MAX_X = BASE_W - BASE_SPRITE_W - 6;
+const MIN_Y = 50;
+const MAX_Y = 128;
+
+function clampScale(value) {
+  return Math.round(Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number.isFinite(value) ? value : DEFAULT_SCALE)) * 100) / 100;
+}
+
+function stageDims(scale) {
+  const s = clampScale(scale);
+  return {
+    s,
+    w: Math.round(Math.max(460, BASE_W * s)),
+    h: Math.round(Math.max(216, BASE_H * s)),
+  };
+}
+
+function clampLogicalPos(x, y) {
+  return {
+    x: Math.round(Math.max(MIN_X, Math.min(MAX_X, Number.isFinite(x) ? x : 100))),
+    y: Math.round(Math.max(MIN_Y, Math.min(MAX_Y, Number.isFinite(y) ? y : 106))),
+  };
+}
+
+function logicalToScreen(x, y, scale) {
+  const { s, w: stageW, h: stageH } = stageDims(scale);
+  const spriteW = BASE_SPRITE_W * s;
+  const spriteH = 136 * s + 24;
+  const offsetX = (stageW - BASE_W * s) / 2;
+  return {
+    x: Math.round(Math.max(4, Math.min(stageW - spriteW - 4, offsetX + x * s))),
+    y: Math.round(Math.max(34, Math.min(stageH - spriteH - 26, y * s))),
+  };
+}
+
+function loadInitialPrefs() {
+  let raw = window.__SAVED_PREFS__;
+  if (!raw) {
+    try {
+      raw = JSON.parse(localStorage.getItem('open_bot_avatar_colony_prefs_v1') || 'null');
+    } catch {
+      raw = null;
+    }
+  }
+  const prefs = { formation: 'huddle', scale: DEFAULT_SCALE, agents: {} };
+  if (raw && typeof raw === 'object') {
+    if (raw.formation === 'cluster' || raw.formation === 'huddle') {
+      prefs.formation = raw.formation;
+    }
+    if (typeof raw.scale === 'number') {
+      prefs.scale = clampScale(raw.scale);
+    }
+    for (const item of DEFAULT_ROSTER) {
+      const saved = raw.agents?.[item.key];
+      const basePos = FORMATIONS[prefs.formation][item.key];
+      const defId = saved && DEFS[saved.defId] ? saved.defId : item.defId;
+      const mat = saved && MATERIALS[saved.mat] ? saved.mat : item.mat;
+      const color = saved && /^#[0-9a-f]{6}$/i.test(saved.color || '') ? saved.color.toLowerCase() : item.color;
+      const pos = saved ? clampLogicalPos(saved.x, saved.y) : { ...basePos };
+      prefs.agents[item.key] = { defId, mat, color, x: pos.x, y: pos.y };
+    }
+  } else {
+    for (const item of DEFAULT_ROSTER) {
+      const basePos = FORMATIONS[prefs.formation][item.key];
+      prefs.agents[item.key] = { defId: item.defId, mat: item.mat, color: item.color, x: basePos.x, y: basePos.y };
+    }
+  }
+  return prefs;
+}
+
+let prefs = loadInitialPrefs();
+let saveTimer = 0;
+function scheduleSavePrefs() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const serialized = JSON.stringify(prefs);
+    try {
+      localStorage.setItem('open_bot_avatar_colony_prefs_v1', serialized);
+    } catch {
+      // Ignore storage failures in ephemeral webviews.
+    }
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'savePrefs', prefs: serialized });
+  }, 150);
+}
+
+const pets = new Map();
+let activeAgentKey = 'workbuddy';
+let drawerOpen = false;
+let connOpen = false;
+let hudVisible = false;
+let hudHideTimer = 0;
+let activeDragging = false;
+let lastHitPayload = '';
+
+function collectHitRects(force = false) {
+  const rects = [];
+  const pushRect = (node) => {
+    if (!node) return;
+    const r = node.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      rects.push([Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]);
+    }
+  };
+  for (const pet of pets.values()) {
+    pushRect(pet.card);
+    if (pet.bubble.dataset.show === 'true') pushRect(pet.bubble);
+  }
+  if (hudVisible || drawerOpen || connOpen) {
+    pushRect(hudEl);
+    pushRect(resizeHandleEl);
+  }
+  if (drawerOpen) pushRect(drawerEl);
+  if (connOpen) pushRect(connEl);
+
+  const key = JSON.stringify({ rects, dragging: activeDragging });
+  if (!force && key === lastHitPayload) return;
+  lastHitPayload = key;
+  window.webkit?.messageHandlers?.hitRects?.postMessage({ rects, dragging: activeDragging });
+}
+
+function showHud() {
+  clearTimeout(hudHideTimer);
+  if (!hudVisible) {
+    hudVisible = true;
+    document.body.classList.add('hud-visible');
+    collectHitRects();
+  }
+}
+
+function scheduleHideHud() {
+  clearTimeout(hudHideTimer);
+  if (drawerOpen || connOpen || activeDragging) return;
+  hudHideTimer = setTimeout(() => {
+    if (drawerOpen || connOpen || activeDragging) return;
+    hudVisible = false;
+    document.body.classList.remove('hud-visible');
+    collectHitRects();
+  }, 1100);
+}
+
+window.__setGlobalPointer = (x, y) => {
+  setPointer({ x, y });
+};
+
+function applySpritePosition(pet) {
+  const p = prefs.agents[pet.key];
+  const pos = logicalToScreen(p.x, p.y, prefs.scale);
+  pet.card.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+  pet.card.style.zIndex = String(10 + Math.round(p.y / 10));
+}
+
+let scaleNotifyAt = 0;
+let scaleNotifyTimer = 0;
+function postWindowScale(scale, animate = false) {
+  const sendNow = () => {
+    scaleNotifyAt = performance.now();
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'setScale', scale, animate });
+  };
+  const elapsed = performance.now() - scaleNotifyAt;
+  clearTimeout(scaleNotifyTimer);
+  if (elapsed >= 24) {
+    sendNow();
+  } else {
+    scaleNotifyTimer = setTimeout(sendNow, 24 - elapsed);
+  }
+}
+
+function applyScale(nextScale, { notifySwift = true, save = true, animate = false } = {}) {
+  const s = clampScale(nextScale);
+  prefs.scale = s;
+  const dims = stageDims(s);
+  const root = document.documentElement.style;
+  root.setProperty('--scale', String(dims.s));
+  root.setProperty('--stage-w', `${dims.w}px`);
+  root.setProperty('--stage-h', `${dims.h}px`);
+
+  const pct = Math.round(dims.s * 100);
+  if (scaleSliderEl) scaleSliderEl.value = String(pct);
+  if (scaleValEl) scaleValEl.textContent = `${pct}%`;
+
+  for (const pet of pets.values()) {
+    applySpritePosition(pet);
+  }
+  if (notifySwift) {
+    postWindowScale(dims.s, animate);
+  }
+  if (save) {
+    scheduleSavePrefs();
+  }
+  collectHitRects(true);
+}
+
+function computeLookAt(viewerKey, targetKey) {
+  const a = prefs.agents[viewerKey];
+  const b = prefs.agents[targetKey];
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const mag = Math.min(0.92, Math.max(0.38, dist / 150));
+  return {
+    x: Number(((dx / dist) * mag).toFixed(2)),
+    y: Number(((dy / dist) * mag * 0.72).toFixed(2)),
+  };
+}
+
+let socialState = {
+  expiresAt: 0,
+  pair: null,
+  chatterKey: null,
+  chatterText: '',
+  chatterUntil: 0,
+  watchingKey: null,
+};
+
+function pickSocialIntent(now) {
+  const idleKeys = [];
+  const busyKeys = [];
+  for (const [key, pet] of pets) {
+    if (pet.state === 'idle') idleKeys.push(key);
+    else if (pet.state === 'working' || pet.state === 'thinking') busyKeys.push(key);
+  }
+  const nextExpire = now + 3400 + Math.random() * 2000;
+  const roll = Math.random();
+
+  if (idleKeys.length >= 2 && roll < 0.58) {
+    const first = idleKeys[Math.floor(Math.random() * idleKeys.length)];
+    const others = idleKeys.filter((k) => k !== first);
+    const second = others[Math.floor(Math.random() * others.length)];
+    const emitChatter = Math.random() < 0.45;
+    socialState = {
+      expiresAt: nextExpire,
+      pair: [first, second],
+      chatterKey: emitChatter ? first : null,
+      chatterText: emitChatter ? CHATTER_ICONS[Math.floor(Math.random() * CHATTER_ICONS.length)] : '',
+      chatterUntil: now + 2200,
+      watchingKey: null,
+    };
+    return;
+  }
+
+  if (idleKeys.length >= 1 && busyKeys.length >= 1 && roll < 0.84) {
+    const target = busyKeys[Math.floor(Math.random() * busyKeys.length)];
+    socialState = {
+      expiresAt: nextExpire,
+      pair: null,
+      chatterKey: null,
+      chatterText: '',
+      chatterUntil: 0,
+      watchingKey: target,
+    };
+    return;
+  }
+
+  socialState = {
+    expiresAt: nextExpire,
+    pair: null,
+    chatterKey: null,
+    chatterText: '',
+    chatterUntil: 0,
+    watchingKey: null,
+  };
+}
+
+function formatBubbleText(state, tool) {
+  if (state === 'waiting') return tool ? `等你确认 · ${tool}` : '等你确认';
+  if (state === 'blocked') return tool ? `遇到问题 · ${tool}` : '遇到问题！';
+  if (state === 'done') return '本轮结束 ✓';
+  if (state === 'thinking') return '思考中 ···';
+  if (state === 'working') {
+    if (!tool) return '工作中';
+    return TOOL_TEXT[tool] || `工作中 · ${tool}`;
+  }
+  return '';
+}
+
+function updateSocialAndRender() {
+  const now = performance.now();
+  let focus = null;
+  const priority = { waiting: 3, blocked: 2, done: 1 };
+  for (const [key, pet] of pets) {
+    const score = priority[pet.state] || 0;
+    if (score > 0 && (!focus || score > focus.score)) {
+      focus = { key, state: pet.state, score };
+    }
+  }
+
+  if (!focus && now >= socialState.expiresAt) {
+    pickSocialIntent(now);
+  }
+
+  let hitDirty = false;
+  for (const [key, pet] of pets) {
+    let lookAt = null;
+    let mood = pet.state === 'done' ? 'happy' : 'neutral';
+    let bubbleText = '';
+    let isChatter = false;
+
+    if (pet.state !== 'idle') {
+      bubbleText = formatBubbleText(pet.state, pet.tool);
+    } else if (focus && focus.key !== key) {
+      lookAt = computeLookAt(key, focus.key);
+      if (focus.state === 'done') mood = 'happy';
+    } else if (!focus) {
+      if (socialState.pair && (socialState.pair[0] === key || socialState.pair[1] === key)) {
+        const partner = socialState.pair[0] === key ? socialState.pair[1] : socialState.pair[0];
+        lookAt = computeLookAt(key, partner);
+        if (socialState.pair[0] === key) mood = 'happy';
+        if (socialState.chatterKey === key && now < socialState.chatterUntil) {
+          bubbleText = socialState.chatterText;
+          isChatter = true;
+        }
+      } else if (socialState.watchingKey && socialState.watchingKey !== key) {
+        lookAt = computeLookAt(key, socialState.watchingKey);
+      }
+    }
+
+    const renderKey = `${pet.state}|${mood}|${lookAt ? `${lookAt.x},${lookAt.y}` : 'ptr'}`;
+    if (pet.lastRenderKey !== renderKey) {
+      pet.lastRenderKey = renderKey;
+      pet.avatar.update({
+        state: DOCK_POSES[pet.state] || pet.state,
+        mood,
+        lookAt,
+        followPointer: lookAt === null,
+      });
+    }
+
+    const showBubble = Boolean(bubbleText);
+    const bubbleChanged =
+      pet.bubble.textContent !== bubbleText ||
+      pet.bubble.dataset.show !== String(showBubble) ||
+      pet.bubble.classList.contains('chatter') !== isChatter;
+    if (bubbleChanged) {
+      pet.bubble.textContent = bubbleText;
+      pet.bubble.dataset.show = String(showBubble);
+      pet.bubble.classList.toggle('chatter', isChatter);
+      hitDirty = true;
+    }
+  }
+  if (hitDirty) collectHitRects();
+}
+
+function mountColony() {
+  for (const item of DEFAULT_ROSTER) {
+    const cfg = prefs.agents[item.key];
+    const card = document.createElement('article');
+    card.className = 'pet sprite';
+    card.dataset.agent = item.key;
+    card.dataset.state = 'idle';
+    card.style.setProperty('--coat', cfg.color);
+    card.style.setProperty('--state', STATE_META.idle[1]);
+    card.innerHTML =
+      '<div class="bubble" data-show="false"></div>' +
+      '<div class="figure"></div>' +
+      '<div class="shadow"></div>' +
+      '<div class="nametag"><i class="dot"></i><span></span></div>';
+
+    card.querySelector('.nametag span').textContent = item.label;
+    const figure = card.querySelector('.figure');
+    const avatar = mountAvatar(figure, {
+      definition: DEFS[cfg.defId],
+      material: MATERIALS[cfg.mat],
+      color: cfg.color,
+      eyeColor: '#242030',
+      depth: 8,
+      followPointer: true,
+    });
+
+    const pet = {
+      key: item.key,
+      label: item.label,
+      card,
+      bubble: card.querySelector('.bubble'),
+      avatar,
+      state: 'idle',
+      tool: '',
+      lastRenderKey: '',
+    };
+    pets.set(item.key, pet);
+    applySpritePosition(pet);
+    colonyEl.append(card);
+
+    card.addEventListener('pointerenter', showHud);
+    card.addEventListener('pointerleave', scheduleHideHud);
+
+    let dragCtx = null;
+    card.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      card.setPointerCapture(ev.pointerId);
+      const cur = prefs.agents[item.key];
+      dragCtx = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        origX: cur.x,
+        origY: cur.y,
+        moved: false,
+      };
+      activeDragging = true;
+      showHud();
+      collectHitRects(true);
+    });
+
+    card.addEventListener('pointermove', (ev) => {
+      if (!dragCtx || ev.pointerId !== dragCtx.pointerId) return;
+      const dx = ev.clientX - dragCtx.startX;
+      const dy = ev.clientY - dragCtx.startY;
+      if (!dragCtx.moved && Math.hypot(dx, dy) > 4) {
+        dragCtx.moved = true;
+        card.classList.add('dragging');
+      }
+      if (dragCtx.moved) {
+        const s = prefs.scale || DEFAULT_SCALE;
+        const clamped = clampLogicalPos(dragCtx.origX + dx / s, dragCtx.origY + dy / s);
+        prefs.agents[item.key].x = clamped.x;
+        prefs.agents[item.key].y = clamped.y;
+        applySpritePosition(pet);
+        collectHitRects();
+      }
+    });
+
+    const finishDrag = (ev) => {
+      if (!dragCtx || ev.pointerId !== dragCtx.pointerId) return;
+      const wasMoved = dragCtx.moved;
+      dragCtx = null;
+      activeDragging = false;
+      card.classList.remove('dragging');
+      if (wasMoved) {
+        scheduleSavePrefs();
+      } else if (drawerOpen) {
+        selectDrawerAgent(item.key);
+      }
+      collectHitRects(true);
+    };
+    card.addEventListener('pointerup', finishDrag);
+    card.addEventListener('pointercancel', finishDrag);
+    card.addEventListener('dblclick', () => {
+      selectDrawerAgent(item.key);
+      if (!drawerOpen) setDrawerOpen(true);
+    });
+  }
+}
+
+function setDrawerOpen(open) {
+  drawerOpen = open;
+  drawerEl.hidden = !open;
+  if (open) setConnOpen(false, { silent: true });
+  document.body.classList.toggle('drawer-open', open);
+  el('toggle-drawer').setAttribute('aria-expanded', String(open));
+  for (const [key, pet] of pets) {
+    pet.card.classList.toggle('is-selected', open && key === activeAgentKey);
+  }
+  if (open) {
+    showHud();
+    renderDrawer();
+  } else {
+    scheduleHideHud();
+  }
+  window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open });
+  collectHitRects(true);
+  setTimeout(() => collectHitRects(true), 260);
+}
+
+// ---- Agent connection panel (neutral observer hooks) ----
+
+let connStatus = null;
+let connBusy = '';
+let connPollTimer = 0;
+let connNote = '';
+let uninstallArmed = false;
+
+const CONN_HINTS = {
+  workbuddy: '写入 ~/.workbuddy/settings.json（自动备份）',
+  claude: '写入 ~/.claude/settings.json（自动备份）',
+  codex: '写入 ~/.codex/hooks.json；首次需在 Codex 里用 /hooks 审核启用',
+  antigravity: '写入 ~/.gemini/config/hooks.json 与 T3 provider 配置（自动发现）',
+};
+
+function setConnOpen(open, { silent = false } = {}) {
+  connOpen = open;
+  connEl.hidden = !open;
+  document.body.classList.toggle('conn-open', open);
+  el('toggle-conn').setAttribute('aria-expanded', String(open));
+  if (open) {
+    if (!silent && drawerOpen) setDrawerOpen(false);
+    showHud();
+    uninstallArmed = false;
+    refreshConnStatus();
+    clearInterval(connPollTimer);
+    connPollTimer = setInterval(refreshConnStatus, 2000);
+  } else {
+    clearInterval(connPollTimer);
+    connPollTimer = 0;
+    if (!silent) scheduleHideHud();
+  }
+  if (!silent) {
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: open || drawerOpen });
+    collectHitRects(true);
+    setTimeout(() => collectHitRects(true), 260);
+  }
+}
+
+async function refreshConnStatus() {
+  try {
+    const res = await fetch('/admin/status', { cache: 'no-store' });
+    connStatus = await res.json();
+    connNote = '';
+  } catch {
+    connNote = '桥接暂不可达，正在重试…';
+  }
+  renderConnPanel();
+}
+
+function ageText(ms) {
+  if (ms == null) return '尚未收到事件';
+  if (ms < 90_000) return `最近事件 ${Math.max(1, Math.round(ms / 1000))} 秒前`;
+  if (ms < 3_600_000) return `最近事件 ${Math.round(ms / 60_000)} 分钟前`;
+  return `最近事件 ${Math.round(ms / 3_600_000)} 小时前`;
+}
+
+async function connAction(kind, agent) {
+  connBusy = agent || 'all';
+  renderConnPanel();
+  try {
+    const res = await fetch(`/admin/${kind}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(agent ? { agent } : {}),
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+    connNote = kind === 'connect' ? '已写入监听 Hook（只观察，不代批权限）。'
+      : kind === 'disconnect' ? '已移除本应用的 Hook，其他 Hook 原样保留。'
+      : '已卸载全部 Hook 与稳定入口。';
+  } catch (err) {
+    connNote = `操作失败：${err.message}`;
+  }
+  connBusy = '';
+  uninstallArmed = false;
+  await refreshConnStatus();
+}
+
+function renderConnPanel() {
+  if (!connOpen) return;
+  const listEl = el('conn-list');
+  const rows = DEFAULT_ROSTER.map((item) => {
+    const info = connStatus?.[item.key];
+    const configured = Boolean(info?.configured?.installed);
+    const received = (info?.events_received ?? 0) > 0;
+    const row = document.createElement('div');
+    row.className = 'conn-row';
+
+    const head = document.createElement('div');
+    head.className = 'conn-row-head';
+    const dot = document.createElement('i');
+    dot.className = 'tab-dot';
+    dot.style.background = prefs.agents[item.key].color;
+    const name = document.createElement('strong');
+    name.textContent = item.label;
+    const badges = document.createElement('span');
+    badges.className = 'conn-badges';
+    const cfgBadge = document.createElement('em');
+    cfgBadge.className = 'conn-badge';
+    cfgBadge.dataset.on = String(configured);
+    cfgBadge.textContent = configured ? '已配置' : '未配置';
+    const rxBadge = document.createElement('em');
+    rxBadge.className = 'conn-badge';
+    rxBadge.dataset.on = String(received);
+    rxBadge.textContent = received ? `已收到 ${info.events_received} 次` : '未收到事件';
+    badges.append(cfgBadge, rxBadge);
+    head.append(dot, name, badges);
+
+    const hint = document.createElement('p');
+    hint.className = 'conn-hint';
+    hint.textContent = CONN_HINTS[item.key] || '';
+
+    const foot = document.createElement('div');
+    foot.className = 'conn-row-foot';
+    const age = document.createElement('span');
+    age.className = 'conn-age';
+    age.textContent = info ? ageText(info.last_event_age_ms) : '读取中…';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pill-btn conn-btn';
+    btn.disabled = connBusy !== '';
+    btn.textContent = connBusy === item.key ? '处理中…' : configured ? '断开' : '连接';
+    btn.onclick = () => connAction(configured ? 'disconnect' : 'connect', item.key);
+    foot.append(age, btn);
+
+    row.append(head, hint, foot);
+    return row;
+  });
+  listEl.replaceChildren(...rows);
+
+  const noteEl = el('conn-note');
+  noteEl.textContent = connNote || '监听 Hook 只上报脱敏状态：事件名、会话哈希、工具类别。不读取正文，不替你批准任何命令。';
+
+  const uninstallBtn = el('conn-uninstall');
+  uninstallBtn.disabled = connBusy !== '';
+  uninstallBtn.textContent = connBusy === 'all' ? '卸载中…' : uninstallArmed ? '确认卸载？再点一次' : '全部卸载';
+  uninstallBtn.dataset.armed = String(uninstallArmed);
+  uninstallBtn.onclick = () => {
+    if (!uninstallArmed) {
+      uninstallArmed = true;
+      renderConnPanel();
+      return;
+    }
+    connAction('uninstall');
+  };
+}
+
+function selectDrawerAgent(key) {
+  activeAgentKey = key;
+  for (const [k, pet] of pets) {
+    pet.card.classList.toggle('is-selected', drawerOpen && k === activeAgentKey);
+  }
+  renderDrawer();
+}
+
+function applyAgentAppearance(key) {
+  const cfg = prefs.agents[key];
+  const pet = pets.get(key);
+  if (!pet) return;
+  pet.card.style.setProperty('--coat', cfg.color);
+  pet.avatar.update({
+    definition: DEFS[cfg.defId],
+    material: MATERIALS[cfg.mat],
+    color: cfg.color,
+  });
+  pet.lastRenderKey = '';
+  scheduleSavePrefs();
+  renderDrawer();
+}
+
+function renderDrawer() {
+  if (!drawerOpen) return;
+  const cur = prefs.agents[activeAgentKey];
+
+  const tabsEl = el('agent-tabs');
+  tabsEl.replaceChildren(
+    ...DEFAULT_ROSTER.map((item) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'agent-tab';
+      btn.role = 'tab';
+      btn.setAttribute('aria-selected', String(item.key === activeAgentKey));
+      const dot = document.createElement('i');
+      dot.className = 'tab-dot';
+      dot.style.background = prefs.agents[item.key].color;
+      btn.append(dot, item.label);
+      btn.onclick = () => selectDrawerAgent(item.key);
+      return btn;
+    }),
+  );
+
+  const gridEl = el('avatar-grid');
+  gridEl.replaceChildren(
+    ...GALLERY_DEFS.map((def) => {
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = 'av-cell';
+      cell.role = 'option';
+      cell.setAttribute('aria-selected', String(cur.defId === def.id));
+      const thumb = document.createElement('span');
+      thumb.className = 'av-thumb';
+      thumb.innerHTML = renderAvatarSvg(def, {
+        color: AVATAR_COLORS[def.id] || '#ff6a1a',
+        eyeColor: '#242030',
+        size: 24,
+        still: true,
+      });
+      const label = document.createElement('span');
+      label.className = 'av-name';
+      label.textContent = AVATAR_LABELS[def.id] || def.name;
+      cell.append(thumb, label);
+      cell.onclick = () => {
+        prefs.agents[activeAgentKey].defId = def.id;
+        applyAgentAppearance(activeAgentKey);
+      };
+      return cell;
+    }),
+  );
+
+  document.querySelectorAll('[data-mat]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.mat === cur.mat));
+  });
+
+  const paletteEl = el('palette-group');
+  const swatches = PALETTE.map((hex) => {
+    const sw = document.createElement('button');
+    sw.type = 'button';
+    sw.className = 'swatch';
+    sw.style.background = hex;
+    sw.title = hex;
+    sw.setAttribute('aria-pressed', String(cur.color.toLowerCase() === hex.toLowerCase()));
+    sw.onclick = () => {
+      prefs.agents[activeAgentKey].color = hex.toLowerCase();
+      applyAgentAppearance(activeAgentKey);
+    };
+    return sw;
+  });
+
+  const pickerWrap = document.createElement('label');
+  pickerWrap.className = 'color-custom';
+  pickerWrap.title = '自定义任意颜色';
+  const pickerInput = document.createElement('input');
+  pickerInput.type = 'color';
+  pickerInput.value = cur.color;
+  pickerInput.oninput = (ev) => {
+    prefs.agents[activeAgentKey].color = ev.target.value.toLowerCase();
+    applyAgentAppearance(activeAgentKey);
+  };
+  pickerWrap.append(pickerInput);
+  paletteEl.replaceChildren(...swatches, pickerWrap);
+}
+
+function bindControls() {
+  hudEl.addEventListener('pointerenter', showHud);
+  hudEl.addEventListener('pointerleave', scheduleHideHud);
+  drawerEl.addEventListener('pointerenter', showHud);
+  resizeHandleEl.addEventListener('pointerenter', showHud);
+  resizeHandleEl.addEventListener('pointerleave', scheduleHideHud);
+
+  el('toggle-drawer').onclick = () => setDrawerOpen(!drawerOpen);
+  el('close-drawer').onclick = () => setDrawerOpen(false);
+  el('toggle-conn').onclick = () => setConnOpen(!connOpen);
+  el('close-conn').onclick = () => setConnOpen(false);
+  connEl.addEventListener('pointerenter', showHud);
+  el('close-app').onclick = () => {
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'close' });
+  };
+
+  document.querySelectorAll('[data-mat]').forEach((btn) => {
+    btn.onclick = () => {
+      prefs.agents[activeAgentKey].mat = btn.dataset.mat;
+      applyAgentAppearance(activeAgentKey);
+    };
+  });
+
+  const formationBtn = el('toggle-formation');
+  const syncFormationLabel = () => {
+    formationBtn.textContent = prefs.formation === 'cluster' ? '↺ 散开' : '↺ 聚拢';
+  };
+  syncFormationLabel();
+  formationBtn.onclick = () => {
+    prefs.formation = prefs.formation === 'cluster' ? 'huddle' : 'cluster';
+    for (const item of DEFAULT_ROSTER) {
+      const target = FORMATIONS[prefs.formation][item.key];
+      prefs.agents[item.key].x = target.x;
+      prefs.agents[item.key].y = target.y;
+      applySpritePosition(pets.get(item.key));
+    }
+    syncFormationLabel();
+    scheduleSavePrefs();
+    collectHitRects(true);
+  };
+
+  el('reset-all').onclick = () => {
+    prefs.formation = 'huddle';
+    for (const item of DEFAULT_ROSTER) {
+      const target = FORMATIONS.huddle[item.key];
+      prefs.agents[item.key] = {
+        defId: item.defId,
+        mat: item.mat,
+        color: item.color,
+        x: target.x,
+        y: target.y,
+      };
+      applyAgentAppearance(item.key);
+    }
+    syncFormationLabel();
+    applyScale(DEFAULT_SCALE, { notifySwift: true, save: true, animate: true });
+  };
+
+  // Scale slider in HUD
+  scaleSliderEl.addEventListener('pointerdown', () => {
+    activeDragging = true;
+    showHud();
+    collectHitRects(true);
+  });
+  scaleSliderEl.addEventListener('input', () => {
+    applyScale(Number(scaleSliderEl.value) / 100, { notifySwift: true, save: false, animate: false });
+  });
+  const endSlider = () => {
+    if (!activeDragging) return;
+    activeDragging = false;
+    scheduleSavePrefs();
+    collectHitRects(true);
+  };
+  scaleSliderEl.addEventListener('pointerup', endSlider);
+  scaleSliderEl.addEventListener('pointercancel', endSlider);
+  scaleSliderEl.addEventListener('change', () => {
+    activeDragging = false;
+    scheduleSavePrefs();
+    collectHitRects(true);
+  });
+
+  // Corner resize handle drag
+  let resizeDrag = null;
+  resizeHandleEl.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    resizeHandleEl.setPointerCapture(ev.pointerId);
+    resizeDrag = { pointerId: ev.pointerId, startX: ev.screenX, startScale: prefs.scale };
+    activeDragging = true;
+    showHud();
+    collectHitRects(true);
+  });
+  resizeHandleEl.addEventListener('pointermove', (ev) => {
+    if (!resizeDrag || ev.pointerId !== resizeDrag.pointerId) return;
+    const dx = ev.screenX - resizeDrag.startX;
+    applyScale(resizeDrag.startScale + dx / 360, { notifySwift: true, save: false, animate: false });
+  });
+  const endResizeDrag = (ev) => {
+    if (!resizeDrag || ev.pointerId !== resizeDrag.pointerId) return;
+    resizeDrag = null;
+    activeDragging = false;
+    scheduleSavePrefs();
+    collectHitRects(true);
+  };
+  resizeHandleEl.addEventListener('pointerup', endResizeDrag);
+  resizeHandleEl.addEventListener('pointercancel', endResizeDrag);
+
+  // Whole-group drag handle
+  const dragGroupBtn = el('drag-group');
+  let winDrag = null;
+  dragGroupBtn.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    dragGroupBtn.setPointerCapture(ev.pointerId);
+    winDrag = { pointerId: ev.pointerId, startX: ev.screenX, startY: ev.screenY };
+    activeDragging = true;
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'beginWindowDrag' });
+    collectHitRects(true);
+  });
+  dragGroupBtn.addEventListener('pointermove', (ev) => {
+    if (!winDrag || ev.pointerId !== winDrag.pointerId) return;
+    window.webkit?.messageHandlers?.windowAction?.postMessage({
+      type: 'moveWindow',
+      dx: ev.screenX - winDrag.startX,
+      dy: ev.screenY - winDrag.startY,
+    });
+  });
+  const endWinDrag = (ev) => {
+    if (!winDrag || ev.pointerId !== winDrag.pointerId) return;
+    winDrag = null;
+    activeDragging = false;
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'endWindowDrag' });
+    collectHitRects(true);
+  };
+  dragGroupBtn.addEventListener('pointerup', endWinDrag);
+  dragGroupBtn.addEventListener('pointercancel', endWinDrag);
+}
+
+mountColony();
+applyScale(prefs.scale, { notifySwift: false, save: false });
+bindControls();
+
+// Dev/test convenience: ?open=drawer|conn opens a panel on load (used by
+// screenshot capture); harmless in normal use.
+const openParam = new URLSearchParams(location.search).get('open');
+if (openParam === 'drawer') setDrawerOpen(true);
+if (openParam === 'conn') setConnOpen(true);
+updateSocialAndRender();
+collectHitRects(true);
+
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => collectHitRects(true)).observe(document.body);
+}
+setInterval(updateSocialAndRender, 250);
+
+const stream = new EventSource('/events');
+stream.onopen = () => {
+  linkEl.dataset.up = 'true';
+  linkEl.querySelector('em').textContent = '在线';
+};
+stream.onerror = () => {
+  linkEl.dataset.up = 'false';
+  linkEl.querySelector('em').textContent = '重连';
+};
+stream.onmessage = ({ data }) => {
+  const info = JSON.parse(data);
+  for (const [key, pet] of pets) {
+    const next = info.agents?.[key];
+    if (!next) continue;
+    pet.state = next.state;
+    pet.tool = next.tool || '';
+    pet.card.dataset.state = next.state;
+    pet.card.style.setProperty('--state', (STATE_META[next.state] || STATE_META.idle)[1]);
+  }
+  updateSocialAndRender();
+};
