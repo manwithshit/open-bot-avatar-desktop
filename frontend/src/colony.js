@@ -5,7 +5,6 @@ import { mountAvatar } from '../../upstream/packages/core/src/dom/index.ts';
 import { setPointer } from '../../upstream/packages/core/src/dom/clock.ts';
 import { fluffy } from '../../upstream/packages/core/src/dom/materials/fluffy.ts';
 import { glass } from '../../upstream/packages/core/src/dom/materials/glass.ts';
-import DEFAULT_COLORS from '../../upstream/gallery/colors.json';
 
 import book from '../../upstream/gallery/book.json';
 import brain from '../../upstream/gallery/brain.json';
@@ -19,7 +18,6 @@ import ghost from '../../upstream/gallery/ghost.json';
 import magnifier from '../../upstream/gallery/magnifier.json';
 import paintBrush from '../../upstream/gallery/paint-brush.json';
 import palette from '../../upstream/gallery/palette.json';
-import rocket from '../../upstream/gallery/rocket.json';
 import shield from '../../upstream/gallery/shield.json';
 import star from '../../upstream/gallery/star.json';
 import witchHat from '../../upstream/gallery/witch-hat.json';
@@ -34,18 +32,28 @@ const dog = {
   eyes: { x: 50, y: 40, spacing: 17, scale: 1.1 },
 };
 
+const bear = {
+  version: 1,
+  id: 'bear',
+  name: 'Bear',
+  body: {
+    path: 'M50 23C56 23 61 24 65 26C69 16 79 14 84 21C88 27 85 35 79 38C83 44 84 52 80 59C78 63 75 65 72 67C77 73 77 86 65 86H35C23 86 23 73 28 67C25 65 22 63 20 59C16 52 17 44 21 38C15 35 12 27 16 21C21 14 31 16 35 26C39 24 44 23 50 23Z',
+  },
+  eyes: { x: 50, y: 47, spacing: 17, scale: 1.1 },
+};
+
 const AVATAR_LABELS = {
   cat: '猫咪',
   dog: '小狗',
   ghost: '幽灵',
-  rocket: '火箭',
-  shield: '盾牌',
+  star: '星星',
+  bear: '小熊',
   bunny: '兔子',
   bull: '小牛',
   brain: '大脑',
   cloud: '云朵',
   egg: '鸡蛋',
-  star: '星星',
+  shield: '盾牌',
   'witch-hat': '女巫帽',
   controller: '手柄',
   barbell: '哑铃',
@@ -62,17 +70,42 @@ const AVATAR_LABELS = {
 };
 
 const GALLERY_DEFS = [
-  cat, dog, ghost, rocket, shield, bunny, bull, brain,
-  cloud, egg, star, witchHat, book, camera, magnifier, paintBrush,
+  cat, dog, ghost, star, bear, bunny, bull, brain,
+  cloud, egg, shield, witchHat, book, camera, magnifier, paintBrush,
   palette, ...examples,
 ];
 
 const DEFS = Object.fromEntries(GALLERY_DEFS.map((d) => [d.id, d]));
-const AVATAR_COLORS = { ...DEFAULT_COLORS, dog: '#8ee0b6' };
+const AVATAR_COLORS = {
+  cat: '#08c898',
+  dog: '#9872ff',
+  ghost: '#ff7a2f',
+  star: '#3298ff',
+  bear: '#a8693f',
+  bunny: '#ec4899',
+  bull: '#f2384b',
+  brain: '#ec4899',
+  cloud: '#14b3a5',
+  egg: '#f4f4f4',
+  shield: '#3298ff',
+  'witch-hat': '#9872ff',
+  controller: '#ff7a2f',
+  barbell: '#f2384b',
+  mug: '#f4f4f4',
+  lightbulb: '#f8a01c',
+  chat: '#9872ff',
+  sprout: '#08c898',
+  'watering-can': '#14b3a5',
+  book: '#a8693f',
+  camera: '#7a7a7a',
+  magnifier: '#3298ff',
+  'paint-brush': '#08c898',
+  palette: '#a8693f',
+};
 const MATERIALS = { fluffy, glass, flat: 'flat' };
 const PALETTE = [
-  '#f4f4f4', '#a8693f', '#f2384b', '#ff6a1a', '#f8a01c',
-  '#1fbf68', '#14b3a5', '#1f7cf2', '#8b5cf6', '#ec4899', '#7a7a7a',
+  '#f4f4f4', '#a8693f', '#f2384b', '#ff7a2f', '#f8a01c',
+  '#08c898', '#14b3a5', '#3298ff', '#9872ff', '#ec4899', '#7a7a7a',
 ];
 
 const STATE_META = {
@@ -114,10 +147,10 @@ const FORMATIONS = {
 };
 
 const DEFAULT_ROSTER = [
-  { key: 'workbuddy', label: 'WorkBuddy', defId: 'cat', mat: 'fluffy', color: '#fc965a' },
-  { key: 'claude', label: 'Claude Code', defId: 'ghost', mat: 'glass', color: '#b392ff' },
-  { key: 'codex', label: 'Codex', defId: 'dog', mat: 'fluffy', color: '#8ee0b6' },
-  { key: 'antigravity', label: 'Antigravity', defId: 'rocket', mat: 'glass', color: '#78caff' },
+  { key: 'workbuddy', label: 'WorkBuddy', defId: 'cat', mat: 'fluffy', color: '#08c898' },
+  { key: 'claude', label: 'Claude Code', defId: 'ghost', mat: 'fluffy', color: '#ff7a2f' },
+  { key: 'codex', label: 'Codex', defId: 'dog', mat: 'fluffy', color: '#9872ff' },
+  { key: 'antigravity', label: 'Antigravity', defId: 'star', mat: 'fluffy', color: '#3298ff' },
 ];
 
 const DOCK_POSES = Object.fromEntries(
@@ -196,13 +229,16 @@ function loadInitialPrefs() {
       raw = null;
     }
   }
-  const prefs = { formation: 'huddle', scale: DEFAULT_SCALE, agents: {} };
+  const prefs = { formation: 'huddle', scale: DEFAULT_SCALE, showNames: true, agents: {} };
   if (raw && typeof raw === 'object') {
     if (raw.formation === 'cluster' || raw.formation === 'huddle') {
       prefs.formation = raw.formation;
     }
     if (typeof raw.scale === 'number') {
       prefs.scale = clampScale(raw.scale);
+    }
+    if (typeof raw.showNames === 'boolean') {
+      prefs.showNames = raw.showNames;
     }
     for (const item of DEFAULT_ROSTER) {
       const saved = raw.agents?.[item.key];
@@ -238,12 +274,14 @@ function scheduleSavePrefs() {
 }
 
 const pets = new Map();
+const petNotices = new Map();
 let activeAgentKey = 'workbuddy';
 let drawerOpen = false;
 let connOpen = false;
 let hudVisible = false;
 let hudHideTimer = 0;
 let activeDragging = false;
+let lastDragEndAt = 0;
 let lastHitPayload = '';
 
 function collectHitRects(force = false) {
@@ -256,7 +294,7 @@ function collectHitRects(force = false) {
     }
   };
   for (const pet of pets.values()) {
-    pushRect(pet.card);
+    pushRect(prefs.showNames || drawerOpen ? pet.card : pet.figure);
     if (pet.bubble.dataset.show === 'true') pushRect(pet.bubble);
   }
   if (hudVisible || drawerOpen || connOpen) {
@@ -294,6 +332,12 @@ function scheduleHideHud() {
 
 window.__setGlobalPointer = (x, y) => {
   setPointer({ x, y });
+};
+
+window.__flashPetNotice = (agentKey, text) => {
+  if (!pets.has(agentKey) || typeof text !== 'string' || !text) return;
+  petNotices.set(agentKey, { text, until: performance.now() + 2200 });
+  updateSocialAndRender();
 };
 
 function applySpritePosition(pet) {
@@ -449,7 +493,15 @@ function updateSocialAndRender() {
     let bubbleText = '';
     let isChatter = false;
 
-    if (pet.state !== 'idle') {
+    const notice = petNotices.get(key);
+    if (notice && now >= notice.until) {
+      petNotices.delete(key);
+    }
+
+    if (notice && now < notice.until) {
+      bubbleText = notice.text;
+      isChatter = true;
+    } else if (pet.state !== 'idle') {
       bubbleText = formatBubbleText(pet.state, pet.tool);
     } else if (focus && focus.key !== key) {
       lookAt = computeLookAt(key, focus.key);
@@ -524,6 +576,7 @@ function mountColony() {
       key: item.key,
       label: item.label,
       card,
+      figure,
       bubble: card.querySelector('.bubble'),
       avatar,
       state: 'idle',
@@ -542,11 +595,15 @@ function mountColony() {
       if (ev.button !== 0) return;
       ev.preventDefault();
       card.setPointerCapture(ev.pointerId);
+      const mode = (drawerOpen || ev.altKey) ? 'pet' : 'window';
       const cur = prefs.agents[item.key];
       dragCtx = {
+        mode,
         pointerId: ev.pointerId,
-        startX: ev.clientX,
-        startY: ev.clientY,
+        startClientX: ev.clientX,
+        startClientY: ev.clientY,
+        startScreenX: ev.screenX,
+        startScreenY: ev.screenY,
         origX: cur.x,
         origY: cur.y,
         moved: false,
@@ -558,13 +615,23 @@ function mountColony() {
 
     card.addEventListener('pointermove', (ev) => {
       if (!dragCtx || ev.pointerId !== dragCtx.pointerId) return;
-      const dx = ev.clientX - dragCtx.startX;
-      const dy = ev.clientY - dragCtx.startY;
+      const dx = dragCtx.mode === 'window'
+        ? ev.screenX - dragCtx.startScreenX
+        : ev.clientX - dragCtx.startClientX;
+      const dy = dragCtx.mode === 'window'
+        ? ev.screenY - dragCtx.startScreenY
+        : ev.clientY - dragCtx.startClientY;
       if (!dragCtx.moved && Math.hypot(dx, dy) > 4) {
         dragCtx.moved = true;
         card.classList.add('dragging');
+        if (dragCtx.mode === 'window') {
+          window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'beginWindowDrag', dx, dy });
+        }
       }
-      if (dragCtx.moved) {
+      if (!dragCtx.moved) return;
+      if (dragCtx.mode === 'window') {
+        window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'moveWindow', dx, dy });
+      } else {
         const s = prefs.scale || DEFAULT_SCALE;
         const clamped = clampLogicalPos(dragCtx.origX + dx / s, dragCtx.origY + dy / s);
         prefs.agents[item.key].x = clamped.x;
@@ -575,21 +642,42 @@ function mountColony() {
     });
 
     const finishDrag = (ev) => {
-      if (!dragCtx || ev.pointerId !== dragCtx.pointerId) return;
-      const wasMoved = dragCtx.moved;
+      if (!dragCtx || (ev?.pointerId != null && ev.pointerId !== dragCtx.pointerId)) return;
+      const { mode, moved } = dragCtx;
       dragCtx = null;
       activeDragging = false;
       card.classList.remove('dragging');
-      if (wasMoved) {
-        scheduleSavePrefs();
+      if (moved) {
+        lastDragEndAt = performance.now();
+        if (mode === 'window') {
+          window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'endWindowDrag' });
+        } else {
+          scheduleSavePrefs();
+        }
       } else if (drawerOpen) {
         selectDrawerAgent(item.key);
       }
       collectHitRects(true);
+      if (!drawerOpen && !connOpen) scheduleHideHud();
     };
     card.addEventListener('pointerup', finishDrag);
     card.addEventListener('pointercancel', finishDrag);
-    card.addEventListener('dblclick', () => {
+    card.addEventListener('lostpointercapture', finishDrag);
+    card.addEventListener('dblclick', (ev) => {
+      ev.preventDefault();
+      if (activeDragging || performance.now() - lastDragEndAt < 380) return;
+      if (drawerOpen) {
+        selectDrawerAgent(item.key);
+        return;
+      }
+      card.classList.remove('activating');
+      void card.offsetWidth;
+      card.classList.add('activating');
+      setTimeout(() => card.classList.remove('activating'), 260);
+      window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'activateAgent', agent: item.key });
+    });
+    card.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
       selectDrawerAgent(item.key);
       if (!drawerOpen) setDrawerOpen(true);
     });
@@ -892,6 +980,25 @@ function bindControls() {
     };
   });
 
+  const namesBtn = el('toggle-names');
+  const applyShowNames = (show, { save = true } = {}) => {
+    prefs.showNames = Boolean(show);
+    document.body.classList.toggle('names-hidden', !prefs.showNames);
+    if (namesBtn) {
+      namesBtn.textContent = prefs.showNames ? '藏名' : '显名';
+      namesBtn.setAttribute('aria-pressed', String(prefs.showNames));
+      namesBtn.title = prefs.showNames
+        ? '隐藏宠物名字（隐藏后鼠标悬停单只仍会临时显示）'
+        : '恢复常驻显示所有宠物名字';
+    }
+    if (save) scheduleSavePrefs();
+    collectHitRects(true);
+  };
+  applyShowNames(prefs.showNames, { save: false });
+  if (namesBtn) {
+    namesBtn.onclick = () => applyShowNames(!prefs.showNames);
+  }
+
   const formationBtn = el('toggle-formation');
   const syncFormationLabel = () => {
     formationBtn.textContent = prefs.formation === 'cluster' ? '↺ 散开' : '↺ 聚拢';
@@ -924,6 +1031,7 @@ function bindControls() {
       applyAgentAppearance(item.key);
     }
     syncFormationLabel();
+    applyShowNames(true, { save: false });
     applyScale(DEFAULT_SCALE, { notifySwift: true, save: true, animate: true });
   };
 
@@ -944,6 +1052,7 @@ function bindControls() {
   };
   scaleSliderEl.addEventListener('pointerup', endSlider);
   scaleSliderEl.addEventListener('pointercancel', endSlider);
+  scaleSliderEl.addEventListener('lostpointercapture', endSlider);
   scaleSliderEl.addEventListener('change', () => {
     activeDragging = false;
     scheduleSavePrefs();
@@ -967,44 +1076,16 @@ function bindControls() {
     applyScale(resizeDrag.startScale + dx / 360, { notifySwift: true, save: false, animate: false });
   });
   const endResizeDrag = (ev) => {
-    if (!resizeDrag || ev.pointerId !== resizeDrag.pointerId) return;
+    if (!resizeDrag || (ev?.pointerId != null && ev.pointerId !== resizeDrag.pointerId)) return;
     resizeDrag = null;
     activeDragging = false;
     scheduleSavePrefs();
     collectHitRects(true);
+    if (!drawerOpen && !connOpen) scheduleHideHud();
   };
   resizeHandleEl.addEventListener('pointerup', endResizeDrag);
   resizeHandleEl.addEventListener('pointercancel', endResizeDrag);
-
-  // Whole-group drag handle
-  const dragGroupBtn = el('drag-group');
-  let winDrag = null;
-  dragGroupBtn.addEventListener('pointerdown', (ev) => {
-    if (ev.button !== 0) return;
-    ev.preventDefault();
-    dragGroupBtn.setPointerCapture(ev.pointerId);
-    winDrag = { pointerId: ev.pointerId, startX: ev.screenX, startY: ev.screenY };
-    activeDragging = true;
-    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'beginWindowDrag' });
-    collectHitRects(true);
-  });
-  dragGroupBtn.addEventListener('pointermove', (ev) => {
-    if (!winDrag || ev.pointerId !== winDrag.pointerId) return;
-    window.webkit?.messageHandlers?.windowAction?.postMessage({
-      type: 'moveWindow',
-      dx: ev.screenX - winDrag.startX,
-      dy: ev.screenY - winDrag.startY,
-    });
-  });
-  const endWinDrag = (ev) => {
-    if (!winDrag || ev.pointerId !== winDrag.pointerId) return;
-    winDrag = null;
-    activeDragging = false;
-    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'endWindowDrag' });
-    collectHitRects(true);
-  };
-  dragGroupBtn.addEventListener('pointerup', endWinDrag);
-  dragGroupBtn.addEventListener('pointercancel', endWinDrag);
+  resizeHandleEl.addEventListener('lostpointercapture', endResizeDrag);
 }
 
 mountColony();
@@ -1027,11 +1108,11 @@ setInterval(updateSocialAndRender, 250);
 const stream = new EventSource('/events');
 stream.onopen = () => {
   linkEl.dataset.up = 'true';
-  linkEl.querySelector('em').textContent = '在线';
+  linkEl.title = '本地桥接：在线';
 };
 stream.onerror = () => {
   linkEl.dataset.up = 'false';
-  linkEl.querySelector('em').textContent = '重连';
+  linkEl.title = '本地桥接：重连中';
 };
 stream.onmessage = ({ data }) => {
   const info = JSON.parse(data);

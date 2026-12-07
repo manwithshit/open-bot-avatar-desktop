@@ -1,9 +1,9 @@
 """Local, in-memory desktop avatar bridge.
 
 Runs from the bundled relocatable Python runtime; no system Python needed.
-- Listens on loopback only. Preferred port 49731; if another service (e.g. the
-  legacy demo) already owns it, we bind an isolated ephemeral port instead and
-  publish the actual port to the support dir so our hooks always find us.
+- Listens on loopback only on an isolated ephemeral port (DEFAULT_PORT = 0)
+  and publishes the actual port to runtime.json in Application Support so hooks
+  always find the running instance without port conflicts.
 - Admin endpoints let the in-app panel connect/disconnect each agent's neutral
   observer hooks, inspect configured-vs-receiving status, and uninstall.
 - On exit (SIGTERM/SIGINT or parent death) the port file is removed.
@@ -14,17 +14,20 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from hookcore.projection import AGENTS, EVENTS, TOOLS, DEFAULT_PORT, support_dir, PORT_FILE_NAME
+from hookcore.projection import (
+    AGENTS, DEFAULT_PORT, EVENTS, PORT_FILE_NAME, TOOLS, is_allowed_host_bundle, support_dir,
+)
 from hookcore import manager
 from hookcore.provision import ensure_helper, remove_helper
 
@@ -39,7 +42,7 @@ class Bridge:
         self.sessions = {}
         self.legacy_events = deque(maxlen=36)
         self.seq = 0
-        self.activity = {agent: {"count": 0, "last_ts": None} for agent in AGENTS}
+        self.activity = {agent: {"count": 0, "last_ts": None, "last_host_bundle_id": None} for agent in AGENTS}
 
     def _advance(self):
         now = self.clock()
@@ -73,8 +76,20 @@ class Bridge:
                 self.changed.wait(0.12)
             return self._snapshot()
 
-    def put(self, data):
-        import re
+    def host_target(self, agent):
+        with self.changed:
+            self._advance()
+            active = [item for (owner, _), item in self.sessions.items() if owner == agent]
+            if active:
+                top = max(active, key=lambda x: (RANK[x["state"]], x["order"]))
+                return {"agent": agent, "active": True, "bundle_id": top.get("host_bundle_id")}
+            return {
+                "agent": agent,
+                "active": False,
+                "bundle_id": self.activity[agent]["last_host_bundle_id"],
+            }
+
+    def put(self, data, host_bundle_id=None):
         agent = data.get("agent", "workbuddy")
         event, sid = data.get("event"), data.get("session_hash", data.get("session"))
         allowed = EVENTS - {"PreInvocation", "PostInvocation"}
@@ -87,6 +102,7 @@ class Bridge:
         tool = data.get("tool_name", data.get("tool", ""))
         tool = tool if tool in TOOLS else ("Other" if tool else "")
         error = data.get("is_error", data.get("error")) is True or event in ("PostToolUseFailure", "StopFailure")
+        valid_bundle = host_bundle_id if is_allowed_host_bundle(host_bundle_id) else None
         with self.changed:
             self._advance()
             now = self.clock()
@@ -95,11 +111,21 @@ class Bridge:
                 owned = [k for k in self.sessions if k[0] == agent]
                 if len(owned) >= 128:
                     del self.sessions[min(owned, key=lambda k: self.sessions[k]["order"])]
-            item = self.sessions.setdefault(key, dict(state="idle", tool="", hold=0, pending=False, order=0, expires=now+self.stale))
+            item = self.sessions.setdefault(
+                key,
+                dict(state="idle", tool="", hold=0, pending=False, order=0, expires=now+self.stale, host_bundle_id=None),
+            )
             self.seq += 1
             act = self.activity[agent]
             act["count"] += 1
             act["last_ts"] = int(time.time() * 1000)
+            if valid_bundle:
+                item["host_bundle_id"] = valid_bundle
+                act["last_host_bundle_id"] = valid_bundle
+            elif event != "SessionStart" and item.get("host_bundle_id") is None:
+                # Active session with unknown/headless origin clears stale idle fallback
+                # so double-clicking won't silently focus an unrelated client.
+                act["last_host_bundle_id"] = None
             if agent == "workbuddy":
                 self.legacy_events.append(dict(seq=self.seq, ts=int(time.time()*1000), session_hash=sid,
                                                event=event, tool_name=tool, is_error=error))
@@ -166,7 +192,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < n <= 1024 or self.headers.get_content_type() != "application/json":
                     return self.reply(400)
                 self.connection.settimeout(1)
-                self.server.bridge.put(json.loads(self.rfile.read(n)))
+                host_bundle = self.headers.get("X-Hook-Host-Bundle")
+                self.server.bridge.put(json.loads(self.rfile.read(n)), host_bundle_id=host_bundle)
             except (ValueError, TypeError, AttributeError, OSError):
                 return self.reply(400)
             return self.reply(204)
@@ -197,9 +224,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.local_request():
             return self.reply(403)
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path == "/state":
             return self.reply(200, json.dumps(self.server.bridge.snapshot()).encode())
+        if path == "/admin/host":
+            agent = (parse_qs(parsed.query).get("agent") or [""])[0]
+            if agent not in AGENTS:
+                return self.reply(400)
+            return self.reply(200, json.dumps(self.server.bridge.host_target(agent)).encode())
         if path == "/admin/status":
             try:
                 configured = manager.status_all()

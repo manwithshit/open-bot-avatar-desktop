@@ -12,6 +12,7 @@ final class TransparentWebView: WKWebView {
 
 final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private let prefsKey = "open_bot_avatar_colony_prefs_v1"
+    private let originKey = "open_bot_avatar_window_origin_v1"
     private let defaultScale: CGFloat = 0.72
     private let minScale: CGFloat = 0.45
     private let maxScale: CGFloat = 1.25
@@ -24,11 +25,15 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     private var hitRects: [NSRect] = []
     private var jsDragging = false
     private var windowDragging = false
+    private var dragIdleSince: TimeInterval?
     private var dragStartOrigin = NSPoint.zero
+    private var dragStartMouse = NSPoint.zero
     private var preDrawerOriginY: CGFloat?
     private var pointerTimer: Timer?
     private var lastPointer = NSPoint(x: -9999, y: -9999)
     private var bridgeProcess: Process?
+    private var bridgeBaseURL: URL?
+    private var activateSeq: UInt64 = 0
     private var signalSources: [DispatchSourceSignal] = []
 
     // MARK: - Bundled bridge lifecycle (no system Python / CLT required)
@@ -250,15 +255,21 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         if let idx = CommandLine.arguments.firstIndex(of: "--move-to"), idx + 2 < CommandLine.arguments.count,
            let mx = Double(CommandLine.arguments[idx + 1]), let my = Double(CommandLine.arguments[idx + 2]) {
             window.setFrameOrigin(NSPoint(x: mx, y: my))
+        } else if !CommandLine.arguments.contains("--self-check"),
+                  let saved = loadSavedWindowOrigin(for: size) {
+            window.setFrameOrigin(saved)
         }
 
         page.navigationDelegate = self
         page.configuration.userContentController.add(self, name: "hitRects")
         page.configuration.userContentController.add(self, name: "windowAction")
 
-        // URL resolution: explicit arg (dev/self-check) → own bundled bridge.
+        // URL resolution: explicit loopback arg (dev/self-check) → own bundled bridge.
         var address: URLComponents?
-        if CommandLine.arguments.count > 1, let arg = URLComponents(string: CommandLine.arguments[1]), arg.scheme != nil {
+        if CommandLine.arguments.count > 1,
+           let arg = URLComponents(string: CommandLine.arguments[1]),
+           arg.scheme == "http",
+           arg.host == "127.0.0.1" || arg.host == "localhost" {
             address = arg
         } else if let base = startBridge(), let parsed = URLComponents(string: base) {
             address = parsed
@@ -267,6 +278,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
             stopBridge()
             NSApp.terminate(nil)
             return
+        }
+        if var baseComps = address {
+            baseComps.path = ""
+            baseComps.query = nil
+            baseComps.fragment = nil
+            bridgeBaseURL = baseComps.url
         }
         installSignalHandlers()
         page.load(URLRequest(url: url))
@@ -283,6 +300,49 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         RunLoop.main.add(pointerTimer!, forMode: .common)
     }
 
+    private func targetVisibleFrame(for origin: NSPoint, size: NSSize) -> NSRect? {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return nil }
+        let center = NSPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+        if let containing = screens.first(where: { $0.frame.contains(center) }) {
+            return containing.visibleFrame
+        }
+        // Pick the screen whose visibleFrame is closest to the candidate center.
+        let nearest = screens.min { a, b in
+            let fa = a.visibleFrame
+            let fb = b.visibleFrame
+            let da = hypot(center.x - min(max(center.x, fa.minX), fa.maxX), center.y - min(max(center.y, fa.minY), fa.maxY))
+            let db = hypot(center.x - min(max(center.x, fb.minX), fb.maxX), center.y - min(max(center.y, fb.minY), fb.maxY))
+            return da < db
+        }
+        return nearest?.visibleFrame
+    }
+
+    private func clampedWindowOrigin(_ origin: NSPoint, for size: NSSize) -> NSPoint {
+        guard let visible = targetVisibleFrame(for: origin, size: size) else {
+            return NSPoint(x: round(origin.x), y: round(origin.y))
+        }
+        let maxX = max(visible.minX, visible.maxX - size.width)
+        let maxY = max(visible.minY, visible.maxY - size.height)
+        return NSPoint(
+            x: round(min(maxX, max(visible.minX, origin.x))),
+            y: round(min(maxY, max(visible.minY, origin.y)))
+        )
+    }
+
+    private func saveWindowOrigin(_ origin: NSPoint) {
+        let clamped = clampedWindowOrigin(origin, for: window.frame.size)
+        UserDefaults.standard.set([Double(clamped.x), Double(clamped.y)], forKey: originKey)
+    }
+
+    private func loadSavedWindowOrigin(for size: NSSize) -> NSPoint? {
+        guard let coords = UserDefaults.standard.array(forKey: originKey) as? [Double], coords.count == 2 else {
+            return nil
+        }
+        let origin = NSPoint(x: coords[0], y: coords[1])
+        return clampedWindowOrigin(origin, for: size)
+    }
+
     private func syncMouseAndPointer() {
         guard window != nil, window.isVisible else { return }
         let pt = NSEvent.mouseLocation
@@ -291,18 +351,37 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         let localY = frame.maxY - pt.y
 
         if windowDragging || jsDragging {
-            if window.ignoresMouseEvents {
+            if (NSEvent.pressedMouseButtons & 1) == 0 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if let since = dragIdleSince {
+                    if now - since >= 0.3 {
+                        windowDragging = false
+                        jsDragging = false
+                        dragIdleSince = nil
+                        preDrawerOriginY = nil
+                        window.ignoresMouseEvents = true
+                    }
+                } else {
+                    dragIdleSince = now
+                }
+            } else {
+                dragIdleSince = nil
+            }
+            if (windowDragging || jsDragging) && window.ignoresMouseEvents {
                 window.ignoresMouseEvents = false
             }
-        } else if NSEvent.pressedMouseButtons != 0 {
-            // Preserve hit state when drag started on our window, never hijack external drags.
         } else {
-            let insideWindow = localX >= 0 && localX <= frame.width && localY >= 0 && localY <= frame.height
-            let hit = insideWindow && hitRects.contains { rect in
-                rect.insetBy(dx: -8, dy: -8).contains(NSPoint(x: localX, y: localY))
-            }
-            if window.ignoresMouseEvents == hit {
-                window.ignoresMouseEvents = !hit
+            dragIdleSince = nil
+            if NSEvent.pressedMouseButtons != 0 {
+                // Preserve hit state when drag started on our window, never hijack external drags.
+            } else {
+                let insideWindow = localX >= 0 && localX <= frame.width && localY >= 0 && localY <= frame.height
+                let hit = insideWindow && hitRects.contains { rect in
+                    rect.insetBy(dx: -8, dy: -8).contains(NSPoint(x: localX, y: localY))
+                }
+                if window.ignoresMouseEvents == hit {
+                    window.ignoresMouseEvents = !hit
+                }
             }
         }
 
@@ -315,7 +394,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, message.frameInfo.request.url?.host == "127.0.0.1" else { return }
+        guard message.frameInfo.isMainFrame,
+              let reqURL = message.frameInfo.request.url,
+              let base = bridgeBaseURL,
+              reqURL.scheme == base.scheme,
+              reqURL.host == base.host,
+              reqURL.port == base.port else { return }
 
         if message.name == "hitRects" {
             var rawRects: [[Any]]?
@@ -348,16 +432,34 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         if message.name == "windowAction", let dict = message.body as? [String: Any], let type = dict["type"] as? String {
             switch type {
             case "beginWindowDrag":
+                let initDx = (dict["dx"] as? NSNumber)?.doubleValue ?? 0
+                let initDy = (dict["dy"] as? NSNumber)?.doubleValue ?? 0
+                let nowMouse = NSEvent.mouseLocation
                 dragStartOrigin = window.frame.origin
+                dragStartMouse = NSPoint(x: nowMouse.x - initDx, y: nowMouse.y + initDy)
                 windowDragging = true
                 window.ignoresMouseEvents = false
+                if initDx != 0 || initDy != 0 {
+                    let initial = clampedWindowOrigin(
+                        NSPoint(x: dragStartOrigin.x + initDx, y: dragStartOrigin.y - initDy),
+                        for: window.frame.size
+                    )
+                    window.setFrameOrigin(initial)
+                }
             case "moveWindow":
-                guard windowDragging,
-                      let dx = (dict["dx"] as? NSNumber)?.doubleValue,
-                      let dy = (dict["dy"] as? NSNumber)?.doubleValue else { return }
-                window.setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y - dy))
+                guard windowDragging else { return }
+                let nowMouse = NSEvent.mouseLocation
+                let rawOrigin = NSPoint(
+                    x: dragStartOrigin.x + (nowMouse.x - dragStartMouse.x),
+                    y: dragStartOrigin.y + (nowMouse.y - dragStartMouse.y)
+                )
+                window.setFrameOrigin(clampedWindowOrigin(rawOrigin, for: window.frame.size))
             case "endWindowDrag":
                 windowDragging = false
+                preDrawerOriginY = nil
+                let clamped = clampedWindowOrigin(window.frame.origin, for: window.frame.size)
+                window.setFrameOrigin(clamped)
+                saveWindowOrigin(clamped)
             case "setScale":
                 let nextScale = (dict["scale"] as? NSNumber)?.doubleValue ?? Double(defaultScale)
                 let animate = (dict["animate"] as? Bool) ?? false
@@ -374,12 +476,213 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                    (try? JSONSerialization.jsonObject(with: data)) != nil {
                     UserDefaults.standard.set(prefs, forKey: prefsKey)
                 }
+            case "activateAgent":
+                if let agent = dict["agent"] as? String {
+                    requestActivateAgent(agent)
+                }
             case "close":
                 window.close()
             default:
                 break
             }
         }
+    }
+
+    // MARK: - Double-click activation of the corresponding agent client
+
+    private static let allowedAgents: Set<String> = ["workbuddy", "claude", "codex", "antigravity"]
+    private static let allowedHostBundles: Set<String> = [
+        "com.workbuddy.workbuddy",
+        "com.anthropic.claudefordesktop",
+        "com.openai.codex",
+        "com.t3tools.t3code",
+        "com.google.antigravity-ide",
+        "com.todesktop.230313mzl4w4u92",
+        "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
+        "dev.zed.Zed",
+        "com.jetbrains.intellij",
+        "com.jetbrains.pycharm",
+        "com.jetbrains.WebStorm",
+        "com.jetbrains.goland",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm",
+        "org.tabby",
+        "co.zeit.hyper",
+    ]
+    private static let dedicatedBundles: [String: [String]] = [
+        "workbuddy": ["com.workbuddy.workbuddy"],
+        "claude": ["com.anthropic.claudefordesktop", "com.t3tools.t3code"],
+        "codex": ["com.openai.codex", "com.t3tools.t3code"],
+        "antigravity": ["com.t3tools.t3code", "com.google.antigravity-ide"],
+    ]
+
+    private enum HostLookupResult {
+        case resolved(isActive: Bool, bundleId: String?)
+        case failed
+    }
+
+    private func requestActivateAgent(_ agent: String) {
+        guard Self.allowedAgents.contains(agent) else { return }
+        activateSeq &+= 1
+        let seq = activateSeq
+        guard let base = bridgeBaseURL,
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false),
+              comps.scheme == "http",
+              comps.host == "127.0.0.1" else {
+            activateClient(for: agent, lookup: .failed, seq: seq)
+            return
+        }
+        comps.path = "/admin/host"
+        comps.queryItems = [URLQueryItem(name: "agent", value: agent)]
+        guard let reqURL = comps.url else {
+            activateClient(for: agent, lookup: .failed, seq: seq)
+            return
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 0.4
+        cfg.timeoutIntervalForResource = 0.5
+        let session = URLSession(configuration: cfg)
+        let task = session.dataTask(with: reqURL) { [weak self] data, response, error in
+            defer { session.finishTasksAndInvalidate() }
+            let result: HostLookupResult
+            if error == nil,
+               let http = response as? HTTPURLResponse,
+               http.statusCode == 200,
+               let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let isActive = obj["active"] as? Bool {
+                var observed: String? = nil
+                if let bid = obj["bundle_id"] as? String, Self.allowedHostBundles.contains(bid) {
+                    observed = bid
+                }
+                result = .resolved(isActive: isActive, bundleId: observed)
+            } else {
+                result = .failed
+            }
+            DispatchQueue.main.async {
+                guard let self = self, self.activateSeq == seq else { return }
+                self.activateClient(for: agent, lookup: result, seq: seq)
+            }
+        }
+        task.resume()
+    }
+
+    private func runningRegularApp(bundleId: String) -> NSRunningApplication? {
+        let selfId = Bundle.main.bundleIdentifier ?? "dev.openbotavatar.desktop"
+        guard bundleId != selfId,
+              bundleId != "dev.openbotavatar.desktop",
+              Self.allowedHostBundles.contains(bundleId) else {
+            return nil
+        }
+        return NSRunningApplication
+            .runningApplications(withBundleIdentifier: bundleId)
+            .first { !$0.isTerminated && $0.activationPolicy == .regular }
+    }
+
+    @discardableResult
+    private func activateAppInstance(_ app: NSRunningApplication) -> Bool {
+        _ = app.unhide()
+        if #available(macOS 14.0, *) {
+            return app.activate()
+        } else {
+            return app.activate(options: [.activateIgnoringOtherApps])
+        }
+    }
+
+    private func bringRunningAppToFront(_ app: NSRunningApplication, agent: String, seq: UInt64) {
+        // Activate first to avoid sending a reopen event that could spawn a blank terminal window.
+        if activateAppInstance(app) {
+            return
+        }
+        if let appURL = app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            cfg.createsNewApplicationInstance = false
+            NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { [weak self] opened, err in
+                DispatchQueue.main.async {
+                    guard let self = self, self.activateSeq == seq else { return }
+                    let target = opened ?? app
+                    let ok = self.activateAppInstance(target)
+                    if err != nil && !ok {
+                        self.flashPetNotice(agent: agent, message: "无法唤起客户端")
+                    }
+                }
+            }
+        } else {
+            flashPetNotice(agent: agent, message: "无法唤起客户端")
+        }
+    }
+
+    private func activateClient(for agent: String, lookup: HostLookupResult, seq: UInt64) {
+        guard self.activateSeq == seq else { return }
+
+        let isActiveSession: Bool
+        let observedBundleId: String?
+        switch lookup {
+        case .failed:
+            flashPetNotice(agent: agent, message: "桥接未响应")
+            return
+        case .resolved(let active, let bid):
+            isActiveSession = active
+            observedBundleId = bid
+        }
+
+        // 1. If the session's recorded host app is running, always bring that exact host to front.
+        if let observed = observedBundleId, let running = runningRegularApp(bundleId: observed) {
+            bringRunningAppToFront(running, agent: agent, seq: seq)
+            return
+        }
+
+        // 2. If there is an active session whose host could not be identified (e.g. tmux/SSH/headless),
+        //    never jump to a potentially unrelated desktop app; show a clear notice instead.
+        if isActiveSession {
+            flashPetNotice(agent: agent, message: "来源不明，请手动切窗")
+            return
+        }
+
+        // 3. When idle, fall back to a running dedicated desktop client for this agent.
+        let dedicated = Self.dedicatedBundles[agent] ?? []
+        for bid in dedicated {
+            if let running = runningRegularApp(bundleId: bid) {
+                bringRunningAppToFront(running, agent: agent, seq: seq)
+                return
+            }
+        }
+
+        // 4. Cold-launch an installed dedicated desktop client (never cold-launch a generic terminal).
+        for bid in dedicated {
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                cfg.createsNewApplicationInstance = false
+                NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { [weak self] opened, err in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.activateSeq == seq else { return }
+                        if let opened = opened {
+                            _ = self.activateAppInstance(opened)
+                        } else if err != nil {
+                            self.flashPetNotice(agent: agent, message: "无法打开客户端")
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        // 5. No matching GUI client found: show a brief non-intrusive notice bubble above the pet.
+        flashPetNotice(agent: agent, message: "未找到对应客户端")
+    }
+
+    private func flashPetNotice(agent: String, message: String) {
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: [agent, message]),
+              let payload = String(data: payloadData, encoding: .utf8) else { return }
+        page?.evaluateJavaScript("(() => { const [a, m] = \(payload); window.__flashPetNotice?.(a, m); })()", completionHandler: nil)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -391,6 +694,27 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
     func applicationWillTerminate(_ notification: Notification) {
         stopBridge()
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let reqURL = navigationAction.request.url,
+              let base = bridgeBaseURL,
+              reqURL.scheme == base.scheme,
+              reqURL.host == base.host,
+              reqURL.port == base.port else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        windowDragging = false
+        jsDragging = false
+        dragIdleSince = nil
+        preDrawerOriginY = nil
+        window.ignoresMouseEvents = true
+        webView.reload()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

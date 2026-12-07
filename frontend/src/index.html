@@ -30,6 +30,7 @@
         </div>
         <div id="palette-group" role="group" aria-label="选择颜色"></div>
       </div>
+      <p class="drawer-tip">展开换装可单只调站位；收起后按住拖整组，双击宠物唤起客户端，右键随时换装</p>
     </aside>
 
     <aside id="conn-panel" hidden aria-label="Agent 接入面板">
@@ -49,16 +50,16 @@
     <button type="button" id="resize-handle" title="按住左右拉动统一缩放四只桌宠" aria-label="拉动缩放整体大小">⤢</button>
 
     <nav id="hud" aria-label="悬浮控制条">
-      <button type="button" id="drag-group" title="按住拖动整组位置">⋮⋮</button>
       <label class="scale-control" title="左右拖动统一调节四只桌宠大小">
         <span class="scale-icon">大小</span>
         <input type="range" id="scale-slider" min="45" max="125" step="1" value="72" aria-label="整体大小">
         <output id="scale-val">72%</output>
       </label>
-      <button type="button" id="toggle-drawer" aria-expanded="false">✦ 换装</button>
+      <button type="button" id="toggle-names" aria-pressed="true" title="隐藏宠物名字（隐藏后鼠标悬停单只仍可查看）">藏名</button>
+      <button type="button" id="toggle-drawer" aria-expanded="false" title="换装与单只摆位">✦ 换装</button>
       <button type="button" id="toggle-conn" aria-expanded="false">⚡ 接入</button>
       <button type="button" id="toggle-formation">↺ 聚拢</button>
-      <span id="link" data-up="false" title="本地桥接状态"><i></i><em>连接中</em></span>
+      <span id="link" data-up="false" title="本地桥接：连接中"><i></i></span>
       <button type="button" id="close-app" title="关闭桌宠">×</button>
     </nav>
   </main>

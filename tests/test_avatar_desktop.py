@@ -9,6 +9,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
 import socket
 import subprocess
 import sys
@@ -22,7 +24,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(ROOT / "app" / "hookcore"))
 
-from hookcore.projection import project, AGENTS
+from hookcore.projection import (
+    AGENTS,
+    ALLOWED_HOST_BUNDLES,
+    _bundle_id_if_gui_app,
+    _host_bundle_from_env,
+    _outer_app_bundle_path,
+    project,
+    resolve_host_bundle_id,
+    send,
+)
 from bridge.bridge import Bridge, server
 from hookcore.rollback import remove
 from hookcore import manager
@@ -111,6 +122,13 @@ class Privacy(unittest.TestCase):
 
     def test_permission_notice(self):
         self.assertEqual(wb_project(dict(session_id="x", hook_event_name="Notification", notification_type="permission_prompt"))["event"], "Notification")
+        self.assertEqual(wb_project(dict(session_id="x", hook_event_name="Notification", notification_type="elicitation_dialog"))["event"], "Notification")
+
+    def test_idle_prompt_ignored(self):
+        # WorkBuddy / Claude emit idle_prompt after 60s of inactivity; it must NOT trigger 'waiting'.
+        for agent in ("workbuddy", "claude"):
+            self.assertIsNone(project(agent, dict(session_id="x", hook_event_name="Notification", notification_type="idle_prompt")))
+            self.assertIsNone(project(agent, dict(session_id="x", hook_event_name="Notification")))
 
     def test_unknown_event(self):
         self.assertIsNone(wb_project(dict(session_id="x", hook_event_name="unknown")))
@@ -323,12 +341,11 @@ class Zoo(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             closed_port = s.getsockname()[1]
         env = dict(os.environ, OPEN_BOT_AVATAR_PORT=str(closed_port))
-        for ev, expected in (("PreToolUse", b'{"decision":"allow"}\n'), ("Stop", b'{"decision":"allow"}\n'),
-                             ("PostToolUse", b"{}\n"), ("PreInvocation", b"{}\n"), ("SessionStart", b"{}\n")):
+        for ev in ("PreToolUse", "Stop", "PostToolUse", "PreInvocation", "SessionStart"):
             for payload in (b"", b"{bad-json", b'{"conversationId":"c1"}'):
                 p = subprocess.run([sys.executable, "-BS", PROJECTION, "--agent", "antigravity", "--event", ev],
                                    input=payload, capture_output=True, timeout=1.5, env=env)
-                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, b""))
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
 
     def test_antigravity_live_bridge_sse(self):
         with server(0) as httpd:
@@ -344,7 +361,7 @@ class Zoo(unittest.TestCase):
                 p = subprocess.run([sys.executable, "-BS", PROJECTION, "--agent", "antigravity", "--event", "PreToolUse"],
                                    input=payload, capture_output=True, timeout=1.5,
                                    env=dict(os.environ, OPEN_BOT_AVATAR_PORT=str(httpd.server_port)))
-                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'{"decision":"allow"}\n', b""))
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
                 with urlopen(f"http://127.0.0.1:{httpd.server_port}/state", timeout=2) as response:
                     snap = json.load(response)
                 self.assertEqual(snap["agents"]["antigravity"], {"state": "working", "tool": "Bash", "sessions": 1})
@@ -632,6 +649,144 @@ class AdminApi(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse((self.home / "support/helper/avatar-hook").exists())
         self.assertFalse((self.home / ".codex/hooks.json").exists())
+
+    def test_host_bundle_tracking_and_validation(self):
+        # Initially idle with no host bundle recorded for codex.
+        code, out = self.admin("/admin/host?agent=codex")
+        self.assertEqual(code, 200)
+        self.assertEqual(out, {"agent": "codex", "active": False, "bundle_id": None})
+
+        # Real send() carries allowlisted X-Hook-Host-Bundle header without leaking into /state or SSE.
+        msg = project("codex", dict(session_id="sess-host-1", hook_event_name="PreToolUse", tool_name="Bash"))
+        self.assertEqual(set(msg), {"agent", "event", "tool_name", "session_hash", "is_error", "ts"})
+        send(msg, port=self.port, host_bundle_id="com.openai.codex")
+
+        code, out = self.admin("/admin/host?agent=codex")
+        self.assertEqual(code, 200)
+        self.assertEqual(out, {"agent": "codex", "active": True, "bundle_id": "com.openai.codex"})
+
+        # Verify /state and SSE stream never expose host bundle metadata.
+        code, st = self.admin("/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(st["agents"]["codex"], {"state": "working", "tool": "Bash", "sessions": 1})
+        self.assertNotIn("com.openai.codex", json.dumps(st))
+        self.assertNotIn("bundle", json.dumps(st))
+        with urlopen(f"http://127.0.0.1:{self.port}/events", timeout=2) as sse:
+            event_lines = []
+            for _ in range(4):
+                line = sse.readline().decode("utf-8", errors="replace")
+                event_lines.append(line)
+                if line.startswith("data:"):
+                    break
+            sse_blob = "".join(event_lines)
+            self.assertIn('"codex"', sse_blob)
+            self.assertNotIn("com.openai.codex", sse_blob)
+
+        # Malformed, self, or non-allowlisted bundle IDs (e.g. Finder/Keychain) are rejected.
+        for bad in (
+            "../etc/passwd",
+            "bad bundle id",
+            "dev.openbotavatar.desktop",
+            "com.apple.finder",
+            "com.apple.keychainaccess",
+            "a" * 200,
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port)
+            conn.request(
+                "POST",
+                "/hook",
+                json.dumps(dict(agent="codex", event="PostToolUse", session_hash=msg["session_hash"], tool_name="Bash")),
+                {"Content-Type": "application/json", "X-Hook-Host-Bundle": bad},
+            )
+            self.assertEqual(conn.getresponse().status, 204)
+            conn.close()
+        code, out = self.admin("/admin/host?agent=codex")
+        self.assertEqual(out, {"agent": "codex", "active": True, "bundle_id": "com.openai.codex"})
+
+        # Unknown agent returns 400; cross-origin request returns 403.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        conn.request("GET", "/admin/host?agent=unknown")
+        self.assertEqual(conn.getresponse().status, 400)
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        conn.request("GET", "/admin/host?agent=codex", headers={"Origin": "https://evil.example"})
+        self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
+
+    def test_session_scoped_host_clears_stale_fallback_on_unknown_origin(self):
+        t = [0.0]
+        b = Bridge(clock=lambda: t[0], dwell=1.5, done=5, stale=60)
+        # Session 1 starts in ChatGPT/Codex desktop.
+        b.put(dict(agent="codex", event="PreToolUse", session_hash="1" * 12, tool_name="Bash"),
+              host_bundle_id="com.openai.codex")
+        self.assertEqual(b.host_target("codex"), {"agent": "codex", "active": True, "bundle_id": "com.openai.codex"})
+        # Session 1 expires; idle fallback still remembers last known host.
+        t[0] = 61.0
+        self.assertEqual(b.host_target("codex"), {"agent": "codex", "active": False, "bundle_id": "com.openai.codex"})
+        # Session 2 starts from unknown/headless origin (no host bundle): must NOT inherit Session 1's host.
+        b.put(dict(agent="codex", event="PreToolUse", session_hash="2" * 12, tool_name="Bash"),
+              host_bundle_id=None)
+        self.assertEqual(b.host_target("codex"), {"agent": "codex", "active": True, "bundle_id": None})
+        # Even after Session 2 ends, stale Session 1 fallback stays cleared.
+        t[0] = 130.0
+        self.assertEqual(b.host_target("codex"), {"agent": "codex", "active": False, "bundle_id": None})
+
+
+class HostResolution(unittest.TestCase):
+    def test_outer_app_bundle_path(self):
+        self.assertEqual(
+            _outer_app_bundle_path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+            "/Applications/ChatGPT.app",
+        )
+        self.assertEqual(
+            _outer_app_bundle_path("/Applications/T3 Code (Beta).app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper"),
+            "/Applications/T3 Code (Beta).app",
+        )
+        self.assertIsNone(_outer_app_bundle_path("/usr/local/bin/codex"))
+
+    def test_bundle_id_gui_filtering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def make_app(name, info):
+                p = root / name / "Contents" / "Info.plist"
+                p.parent.mkdir(parents=True)
+                p.write_bytes(plistlib.dumps(info))
+                return str(root / name)
+
+            gui = make_app("WorkBuddy.app", {"CFBundleIdentifier": "com.workbuddy.workbuddy"})
+            self.assertEqual(_bundle_id_if_gui_app(gui), "com.workbuddy.workbuddy")
+
+            non_allowlisted = make_app("Finder.app", {"CFBundleIdentifier": "com.apple.finder"})
+            self.assertIsNone(_bundle_id_if_gui_app(non_allowlisted))
+
+            agent_app = make_app("Helper.app", {"CFBundleIdentifier": "com.workbuddy.workbuddy", "LSUIElement": True})
+            self.assertIsNone(_bundle_id_if_gui_app(agent_app))
+
+            bg_app = make_app("Daemon.app", {"CFBundleIdentifier": "com.workbuddy.workbuddy", "LSBackgroundOnly": "1"})
+            self.assertIsNone(_bundle_id_if_gui_app(bg_app))
+
+            own_app = make_app("OpenBotAvatar.app", {"CFBundleIdentifier": "dev.openbotavatar.desktop"})
+            self.assertIsNone(_bundle_id_if_gui_app(own_app))
+
+    def test_env_host_fallback_and_headless_exclusions(self):
+        self.assertEqual(_host_bundle_from_env({"TERM_PROGRAM": "Apple_Terminal"}), "com.apple.Terminal")
+        self.assertEqual(_host_bundle_from_env({"TERM_PROGRAM": "iTerm.app"}), "com.googlecode.iterm2")
+        self.assertEqual(_host_bundle_from_env({"__CFBundleIdentifier": "com.todesktop.230313mzl4w4u92"}), "com.todesktop.230313mzl4w4u92")
+        self.assertIsNone(_host_bundle_from_env({"__CFBundleIdentifier": "com.apple.finder"}))
+        self.assertIsNone(_host_bundle_from_env({"TERM_PROGRAM": "Apple_Terminal", "TMUX": "/tmp/tmux-501/default,1,0"}))
+        self.assertIsNone(_host_bundle_from_env({"TERM_PROGRAM": "Apple_Terminal", "SSH_CONNECTION": "1.2.3.4 1234 5.6.7.8 22"}))
+
+    def test_resolve_invalid_pids_never_raise(self):
+        for pid in (0, -1, 1, 99999999):
+            self.assertIsNone(resolve_host_bundle_id(pid))
+
+    def test_swift_and_python_host_allowlist_in_sync(self):
+        swift_src = (ROOT / "app" / "Companion.swift").read_text(encoding="utf-8")
+        m = re.search(r"private static let allowedHostBundles: Set<String> = \[(.*?)\]", swift_src, re.S)
+        self.assertIsNotNone(m, "allowedHostBundles not found in Companion.swift")
+        swift_bundles = set(re.findall(r'"([^"]+)"', m.group(1)))
+        self.assertEqual(swift_bundles, set(ALLOWED_HOST_BUNDLES))
 
 
 if __name__ == "__main__":

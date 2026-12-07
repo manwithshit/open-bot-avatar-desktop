@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-07",
+  "host": "Apple M5",
+  "release_target": "1.0.3",
+  "purpose": "Verify Antigravity PreToolUse/PostToolUse/Stop hook neutrality so the observer hook never bypasses or breaks host permission checks.",
+  "binaries_tested": [
+    "agy CLI (2026-11-30 build)",
+    "T3 Code antigravity-acp binary (2026-11-27 build)"
+  ],
+  "cases": {
+    "empty_json_object": {
+      "stdout": "{}\\n",
+      "result": "DENIED all tool calls including read_file ('tool call denied by pre-tool hook')",
+      "verdict": "unsafe_breaks_tools"
+    },
+    "decision_allow_under_accept_edits": {
+      "stdout": "{\"decision\":\"allow\"}\\n",
+      "mode": "--mode accept-edits",
+      "result": "run_command still auto-denied by headless permission gate (host permission check remained active), but explicit 'allow' wording conflicts with neutral observer contract",
+      "verdict": "replaced_with_empty_stdout"
+    },
+    "empty_stdout_exit_0": {
+      "stdout": "",
+      "mode_accept_edits_run_command": "auto-denied by host permission gate (identical to no-hook baseline)",
+      "mode_default_read_file": "succeeded, PreToolUse/PostToolUse/Stop all fired cleanly on both binaries with zero hook errors or warnings",
+      "verdict": "adopted"
+    }
+  }
+}

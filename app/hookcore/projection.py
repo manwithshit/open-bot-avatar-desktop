@@ -2,9 +2,9 @@
 
 The loopback wire format has six allowlisted fields; prompts, tool arguments,
 outputs, paths and raw session ids never leave this process. The hook is a
-neutral observer: it never approves a command or permission on the user's
-behalf. The only stdout it ever produces is the fixed Antigravity protocol
-acknowledgement required to leave the host's own permission flow untouched.
+strictly neutral observer: it emits empty stdout with exit code 0 for all
+agents (including Antigravity PreToolUse/Stop) and never approves, modifies,
+or blocks any command or permission request on the user's behalf.
 """
 import os
 import sys
@@ -22,6 +22,43 @@ import select
 import socket
 
 APP_SUPPORT_NAME = "OpenBotAvatar"
+SELF_BUNDLE_ID = "dev.openbotavatar.desktop"
+BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ALLOWED_HOST_BUNDLES = frozenset({
+    # Dedicated AI clients & IDEs
+    "com.workbuddy.workbuddy",
+    "com.anthropic.claudefordesktop",
+    "com.openai.codex",
+    "com.t3tools.t3code",
+    "com.google.antigravity-ide",
+    "com.todesktop.230313mzl4w4u92",  # Cursor
+    "com.microsoft.VSCode",
+    "com.microsoft.VSCodeInsiders",
+    "dev.zed.Zed",
+    "com.jetbrains.intellij",
+    "com.jetbrains.pycharm",
+    "com.jetbrains.WebStorm",
+    "com.jetbrains.goland",
+    # macOS Terminals
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "dev.warp.Warp-Stable",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "com.github.wez.wezterm",
+    "org.tabby",
+    "co.zeit.hyper",
+})
+TERM_PROGRAM_BUNDLES = {
+    "Apple_Terminal": "com.apple.Terminal",
+    "iTerm.app": "com.googlecode.iterm2",
+    "ghostty": "com.mitchellh.ghostty",
+    "WarpTerminal": "dev.warp.Warp-Stable",
+    "WezTerm": "com.github.wez.wezterm",
+    "Hyper": "co.zeit.hyper",
+    "Tabby": "org.tabby",
+}
 DEFAULT_PORT = 0
 PORT_FILE_NAME = "runtime.json"
 
@@ -73,12 +110,11 @@ def _map_antigravity_tool(raw_tool):
 
 
 def antigravity_response(event_name):
-    # Protocol acknowledgement only. "allow" here means "this observer hook has
-    # no objection"; the host still runs its own permission review. The string
-    # is constant and never derived from the payload.
-    if event_name in ("PreToolUse", "Stop"):
-        return '{"decision":"allow"}\n'
-    return "{}\n"
+    # Strictly silent neutral observer: empty stdout with exit code 0 leaves
+    # Antigravity's own permission review untouched (verified against both agy
+    # CLI and T3 antigravity-acp; whereas "{}" on PreToolUse causes deny and
+    # '{"decision":"allow"}' explicitly signals allow).
+    return ""
 
 
 def project(agent, raw, event_override=None):
@@ -122,7 +158,7 @@ def project(agent, raw, event_override=None):
         return None
     if not isinstance(sid, str) or not sid:
         return None
-    if event == "Notification" and raw.get("notification_type") not in ("permission_prompt", "elicitation_dialog", "idle_prompt"):
+    if event == "Notification" and raw.get("notification_type") not in ("permission_prompt", "elicitation_dialog"):
         return None
     error = event in ("PostToolUseFailure", "StopFailure") or raw.get("is_error") is True
     response = raw.get("tool_response")
@@ -161,13 +197,120 @@ def resolve_port():
     return None
 
 
-def send(msg, port=None):
+def is_allowed_host_bundle(bundle_id):
+    return (
+        isinstance(bundle_id, str)
+        and bool(BUNDLE_ID_RE.fullmatch(bundle_id))
+        and bundle_id != SELF_BUNDLE_ID
+        and bundle_id in ALLOWED_HOST_BUNDLES
+    )
+
+
+def _outer_app_bundle_path(exec_path):
+    idx = exec_path.find(".app/Contents/")
+    return exec_path[: idx + 4] if idx != -1 else None
+
+
+def _bundle_id_if_gui_app(app_path):
+    plist_path = Path(app_path) / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        return None
+    try:
+        import plistlib
+        info = plistlib.loads(plist_path.read_bytes())
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    if info.get("LSBackgroundOnly") in (True, "1", 1) or info.get("LSUIElement") in (True, "1", 1):
+        return None
+    bid = info.get("CFBundleIdentifier")
+    if is_allowed_host_bundle(bid):
+        return bid
+    return None
+
+
+def _host_bundle_from_env(environ=None):
+    """Fallback for terminal login shells where setuid /usr/bin/login breaks ppid walking."""
+    env = os.environ if environ is None else environ
+    # SSH / tmux sessions cannot be reliably mapped to a local frontmost window.
+    if env.get("SSH_CONNECTION") or env.get("SSH_TTY") or env.get("TMUX"):
+        return None
+    cf_bid = env.get("__CFBundleIdentifier")
+    if is_allowed_host_bundle(cf_bid):
+        return cf_bid
+    term_prog = env.get("TERM_PROGRAM")
+    if isinstance(term_prog, str):
+        mapped = TERM_PROGRAM_BUNDLES.get(term_prog)
+        if is_allowed_host_bundle(mapped):
+            return mapped
+    return None
+
+
+def resolve_host_bundle_id(start_pid=None, environ=None):
+    """Identify the enclosing GUI host app bundle ID on macOS (allowlisted)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import struct
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        # Verified against <sys/proc_info.h> on macOS arm64:
+        # PROC_PIDTBSDINFO = 3, sizeof(struct proc_bsdinfo) = 136, offsetof(pbi_ppid) = 16.
+        PROC_PIDTBSDINFO = 3
+        BSDINFO_SIZE = 136
+        PPID_OFFSET = 16
+        PATH_MAX = 4096
+
+        libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        libc.proc_pidinfo.restype = ctypes.c_int
+        libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        libc.proc_pidpath.restype = ctypes.c_int
+
+        pid = os.getppid() if start_pid is None else int(start_pid)
+        if pid <= 1:
+            return None
+        seen = set()
+        info_buf = ctypes.create_string_buffer(BSDINFO_SIZE)
+        path_buf = ctypes.create_string_buffer(PATH_MAX)
+        for _ in range(20):
+            if pid <= 1 or pid in seen:
+                break
+            seen.add(pid)
+            if libc.proc_pidpath(pid, path_buf, PATH_MAX) > 0:
+                exec_path = path_buf.value.decode("utf-8", errors="replace")
+                app_path = _outer_app_bundle_path(exec_path)
+                if app_path:
+                    bid = _bundle_id_if_gui_app(app_path)
+                    if bid:
+                        return bid
+            if libc.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info_buf, BSDINFO_SIZE) != BSDINFO_SIZE:
+                break
+            pid = struct.unpack_from("<I", info_buf, PPID_OFFSET)[0]
+    except Exception:
+        return None
+    # Only fall back to process environment when inspecting the live caller chain (start_pid is None).
+    if start_pid is None:
+        return _host_bundle_from_env(environ)
+    return None
+
+
+_UNSET = object()
+
+
+def send(msg, port=None, host_bundle_id=_UNSET):
     port = resolve_port() if port is None else port
     if port is None:
         return
+    if host_bundle_id is _UNSET:
+        host_bundle_id = resolve_host_bundle_id()
+    extra = ""
+    if is_allowed_host_bundle(host_bundle_id):
+        extra = f"X-Hook-Host-Bundle: {host_bundle_id}\r\n"
     body = json.dumps(msg).encode("ascii")
     head = (f"POST /hook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+            f"Content-Length: {len(body)}\r\n{extra}Connection: close\r\n\r\n")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.015)
         sock.connect(("127.0.0.1", port))
@@ -224,8 +367,10 @@ def main(argv=None):
         pass
     finally:
         if agent == "antigravity":
-            sys.stdout.write(antigravity_response(event_override))
-            sys.stdout.flush()
+            resp = antigravity_response(event_override)
+            if resp:
+                sys.stdout.write(resp)
+                sys.stdout.flush()
 
 
 if __name__ == "__main__":
