@@ -214,9 +214,10 @@ function logicalToScreen(x, y, scale) {
   const spriteW = BASE_SPRITE_W * s;
   const spriteH = 136 * s + 24;
   const offsetX = (stageW - BASE_W * s) / 2;
+  const offsetY = Math.max(0, stageH - spriteH - 26 - MAX_Y * s);
   return {
     x: Math.round(Math.max(4, Math.min(stageW - spriteW - 4, offsetX + x * s))),
-    y: Math.round(Math.max(34, Math.min(stageH - spriteH - 26, y * s))),
+    y: Math.round(Math.max(34, Math.min(stageH - spriteH - 26, y * s + offsetY))),
   };
 }
 
@@ -293,8 +294,17 @@ function collectHitRects(force = false) {
       rects.push([Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]);
     }
   };
+  let minL = Infinity, minT = Infinity, maxR = -Infinity, maxB = -Infinity;
   for (const pet of pets.values()) {
-    pushRect(prefs.showNames || drawerOpen ? pet.card : pet.figure);
+    const targetNode = (prefs.showNames || drawerOpen) ? pet.card : pet.figure;
+    pushRect(targetNode);
+    const pr = targetNode.getBoundingClientRect();
+    if (pr.width > 0 && pr.height > 0) {
+      if (pr.left < minL) minL = pr.left;
+      if (pr.top < minT) minT = pr.top;
+      if (pr.right > maxR) maxR = pr.right;
+      if (pr.bottom > maxB) maxB = pr.bottom;
+    }
     if (pet.bubble.dataset.show === 'true') pushRect(pet.bubble);
   }
   if (hudVisible || drawerOpen || connOpen) {
@@ -304,11 +314,28 @@ function collectHitRects(force = false) {
   if (drawerOpen) pushRect(drawerEl);
   if (connOpen) pushRect(connEl);
 
-  const key = JSON.stringify({ rects, dragging: activeDragging });
+  const contentBounds = Number.isFinite(minL)
+    ? [Math.round(minL), Math.round(minT), Math.round(maxR - minL), Math.round(maxB - minT)]
+    : null;
+  const key = JSON.stringify({ rects, dragging: activeDragging, contentBounds });
   if (!force && key === lastHitPayload) return;
   lastHitPayload = key;
-  window.webkit?.messageHandlers?.hitRects?.postMessage({ rects, dragging: activeDragging });
+  window.webkit?.messageHandlers?.hitRects?.postMessage({ rects, dragging: activeDragging, contentBounds });
 }
+
+window.__setHudOffset = (dx, dy, handleRx = 0, handleBy = 0) => {
+  const hw = hudEl.offsetWidth || 324;
+  const maxShift = Math.max(0, Math.floor((window.innerWidth - hw) / 2) - 4);
+  const x = Math.max(-maxShift, Math.min(maxShift, Math.round(Number(dx) || 0)));
+  const y = Math.max(0, Math.min(Math.max(0, window.innerHeight - 36), Math.round(Number(dy) || 0)));
+  const rx = Math.max(0, Math.min(Math.max(0, window.innerWidth - 36), Math.round(Number(handleRx) || 0)));
+  const by = Math.max(0, Math.min(Math.max(0, window.innerHeight - 36), Math.round(Number(handleBy) || 0)));
+  hudEl.style.setProperty('--hud-dx', `${x}px`);
+  hudEl.style.setProperty('--hud-dy', `${y}px`);
+  resizeHandleEl.style.setProperty('--handle-rx', `${rx}px`);
+  resizeHandleEl.style.setProperty('--handle-by', `${by}px`);
+  collectHitRects(true);
+};
 
 function showHud() {
   clearTimeout(hudHideTimer);
@@ -546,6 +573,32 @@ function updateSocialAndRender() {
   if (hitDirty) collectHitRects();
 }
 
+const dragCancelFns = [];
+
+window.__cancelAllDrags = () => {
+  for (const cancel of dragCancelFns) {
+    try { cancel(); } catch {}
+  }
+  activeDragging = false;
+  collectHitRects(true);
+  if (!drawerOpen && !connOpen) scheduleHideHud();
+};
+
+window.__openPanel = (which) => {
+  if (which === 'conn') {
+    if (drawerOpen) setDrawerOpen(false);
+    setConnOpen(true);
+  } else if (which === 'drawer') {
+    if (connOpen) setConnOpen(false, { silent: true });
+    setDrawerOpen(true);
+  }
+};
+
+window.__showHudBriefly = () => {
+  showHud();
+  if (!drawerOpen && !connOpen) scheduleHideHud();
+};
+
 function mountColony() {
   for (const item of DEFAULT_ROSTER) {
     const cfg = prefs.agents[item.key];
@@ -663,6 +716,16 @@ function mountColony() {
     card.addEventListener('pointerup', finishDrag);
     card.addEventListener('pointercancel', finishDrag);
     card.addEventListener('lostpointercapture', finishDrag);
+    dragCancelFns.push(() => {
+      if (!dragCtx) return;
+      const { mode, moved } = dragCtx;
+      dragCtx = null;
+      card.classList.remove('dragging');
+      if (moved) {
+        lastDragEndAt = performance.now();
+        if (mode === 'pet') scheduleSavePrefs();
+      }
+    });
     card.addEventListener('dblclick', (ev) => {
       ev.preventDefault();
       if (activeDragging || performance.now() - lastDragEndAt < 380) return;
@@ -709,7 +772,9 @@ function setDrawerOpen(open) {
 let connStatus = null;
 let connBusy = '';
 let connPollTimer = 0;
-let connNote = '';
+let connActionMsg = null; // { text: string, kind: 'ok' | 'warn' | 'error' } | null
+let connReachable = true;
+let lastConnPanelHeight = 0;
 let uninstallArmed = false;
 
 const CONN_HINTS = {
@@ -718,6 +783,50 @@ const CONN_HINTS = {
   codex: '写入 ~/.codex/hooks.json；首次需在 Codex 里用 /hooks 审核启用',
   antigravity: '写入 ~/.gemini/config/hooks.json 与 T3 provider 配置（自动发现）',
 };
+
+function shortenPath(fullPath, home) {
+  if (!fullPath) return '';
+  if (home && fullPath.startsWith(home + '/')) {
+    return '~' + fullPath.slice(home.length);
+  }
+  return fullPath;
+}
+
+function formatRowHint(agentKey, info, home) {
+  const cfg = info?.configured;
+  if (!cfg) return { text: CONN_HINTS[agentKey] || '', state: '' };
+  if (cfg.error) {
+    return { text: `配置错误：${cfg.error}`, state: 'err' };
+  }
+  if (Array.isArray(cfg.warnings) && cfg.warnings.length > 0) {
+    return { text: cfg.warnings[0], state: 'warn' };
+  }
+  const paths = Array.isArray(cfg.paths) && cfg.paths.length ? cfg.paths : (cfg.path ? [cfg.path] : []);
+  const shortList = paths.map((p) => shortenPath(p, home));
+  let summary = shortList.length <= 2
+    ? shortList.join(' + ')
+    : `${shortList[0]} 等 ${shortList.length} 处`;
+  if (agentKey === 'codex') {
+    summary += ' · 首次需 /hooks 审核';
+  }
+  if (cfg.detected === false && !cfg.installed && !cfg.any_installed) {
+    return { text: `未检测到目录 · 连接将写入 ${summary}`, state: '' };
+  }
+  if (cfg.partial) {
+    return { text: `部分路径尚未写入 · ${summary}`, state: 'warn' };
+  }
+  return { text: summary || CONN_HINTS[agentKey] || '', state: '' };
+}
+
+function syncConnPanelHeight() {
+  if (!connOpen) return;
+  const h = Math.max(212, connEl.offsetHeight || 212);
+  if (Math.abs(h - lastConnPanelHeight) >= 2) {
+    lastConnPanelHeight = h;
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: true, panelHeight: h });
+    collectHitRects(true);
+  }
+}
 
 function setConnOpen(open, { silent = false } = {}) {
   connOpen = open;
@@ -728,16 +837,21 @@ function setConnOpen(open, { silent = false } = {}) {
     if (!silent && drawerOpen) setDrawerOpen(false);
     showHud();
     uninstallArmed = false;
+    lastConnPanelHeight = 0;
     refreshConnStatus();
     clearInterval(connPollTimer);
     connPollTimer = setInterval(refreshConnStatus, 2000);
   } else {
     clearInterval(connPollTimer);
     connPollTimer = 0;
+    connActionMsg = null;
+    lastConnPanelHeight = 0;
     if (!silent) scheduleHideHud();
   }
   if (!silent) {
-    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: open || drawerOpen, panelHeight: (open ? connEl : drawerEl).offsetHeight });
+    const h = open ? Math.max(212, connEl.offsetHeight || 212) : drawerEl.offsetHeight;
+    if (open) lastConnPanelHeight = h;
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: open || drawerOpen, panelHeight: h });
     collectHitRects(true);
     setTimeout(() => collectHitRects(true), 260);
   }
@@ -746,10 +860,11 @@ function setConnOpen(open, { silent = false } = {}) {
 async function refreshConnStatus() {
   try {
     const res = await fetch('/admin/status', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     connStatus = await res.json();
-    connNote = '';
+    connReachable = true;
   } catch {
-    connNote = '桥接暂不可达，正在重试…';
+    connReachable = false;
   }
   renderConnPanel();
 }
@@ -761,22 +876,27 @@ function ageText(ms) {
   return `最近事件 ${Math.round(ms / 3_600_000)} 小时前`;
 }
 
-async function connAction(kind, agent) {
+async function connAction(kind, agent, extra = null) {
   connBusy = agent || 'all';
+  connActionMsg = null;
   renderConnPanel();
   try {
+    const payload = agent ? { agent, ...(extra || {}) } : (extra || {});
     const res = await fetch(`/admin/${kind}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(agent ? { agent } : {}),
+      body: JSON.stringify(payload),
     });
     const out = await res.json();
     if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
-    connNote = kind === 'connect' ? '已写入监听 Hook（只观察，不代批权限）。'
-      : kind === 'disconnect' ? '已移除本应用的 Hook，其他 Hook 原样保留。'
-      : '已卸载全部 Hook 与稳定入口。';
+    connActionMsg = {
+      kind: 'ok',
+      text: kind === 'connect' ? '已写入监听 Hook（只观察，不代批权限）。'
+        : kind === 'disconnect' ? (out.skipped?.length ? '已断开正常配置项，格式异常文件未改动。' : '已移除本应用的 Hook，其他 Hook 原样保留。')
+        : '已卸载全部 Hook 与稳定入口。',
+    };
   } catch (err) {
-    connNote = `操作失败：${err.message}`;
+    connActionMsg = { kind: 'error', text: `操作失败：${err.message}` };
   }
   connBusy = '';
   uninstallArmed = false;
@@ -785,10 +905,30 @@ async function connAction(kind, agent) {
 
 function renderConnPanel() {
   if (!connOpen) return;
+  const meta = connStatus?._meta || null;
+  const home = meta?.home || '';
+  const bundleBlocked = meta?.bundle_stable === false;
+
+  const bannerEl = el('conn-bundle-warn');
+  if (bannerEl) {
+    if (bundleBlocked && meta?.bundle_warning) {
+      bannerEl.textContent = meta.bundle_warning;
+      bannerEl.hidden = false;
+    } else {
+      bannerEl.textContent = '';
+      bannerEl.hidden = true;
+    }
+  }
+
   const listEl = el('conn-list');
   const rows = DEFAULT_ROSTER.map((item) => {
     const info = connStatus?.[item.key];
-    const configured = Boolean(info?.configured?.installed);
+    const cfg = info?.configured || {};
+    const configured = Boolean(cfg.installed);
+    const anyInstalled = Boolean(cfg.any_installed);
+    const partial = Boolean(cfg.partial);
+    const disabledByConfig = Boolean(cfg.disabled_by_config);
+    const hasError = Boolean(cfg.error);
     const received = (info?.events_received ?? 0) > 0;
     const row = document.createElement('div');
     row.className = 'conn-row';
@@ -804,8 +944,22 @@ function renderConnPanel() {
     badges.className = 'conn-badges';
     const cfgBadge = document.createElement('em');
     cfgBadge.className = 'conn-badge';
-    cfgBadge.dataset.on = String(configured);
-    cfgBadge.textContent = configured ? '已配置' : '未配置';
+    if (hasError) {
+      cfgBadge.dataset.state = 'err';
+      cfgBadge.textContent = '配置异常';
+    } else if (disabledByConfig) {
+      cfgBadge.dataset.state = 'warn';
+      cfgBadge.textContent = '已禁用';
+    } else if (configured) {
+      cfgBadge.dataset.on = 'true';
+      cfgBadge.textContent = '已配置';
+    } else if (partial) {
+      cfgBadge.dataset.state = 'warn';
+      cfgBadge.textContent = '部分配置';
+    } else {
+      cfgBadge.dataset.on = 'false';
+      cfgBadge.textContent = '未配置';
+    }
     const rxBadge = document.createElement('em');
     rxBadge.className = 'conn-badge';
     rxBadge.dataset.on = String(received);
@@ -813,22 +967,44 @@ function renderConnPanel() {
     badges.append(cfgBadge, rxBadge);
     head.append(dot, name, badges);
 
+    const hintInfo = formatRowHint(item.key, info, home);
     const hint = document.createElement('p');
     hint.className = 'conn-hint';
-    hint.textContent = CONN_HINTS[item.key] || '';
+    if (hintInfo.state) hint.dataset.state = hintInfo.state;
+    hint.textContent = hintInfo.text;
+    hint.title = hintInfo.text;
 
     const foot = document.createElement('div');
     foot.className = 'conn-row-foot';
     const age = document.createElement('span');
     age.className = 'conn-age';
     age.textContent = info ? ageText(info.last_event_age_ms) : '读取中…';
+    const btnGroup = document.createElement('span');
+    btnGroup.className = 'conn-row-btns';
+    if (!configured && anyInstalled) {
+      const discBtn = document.createElement('button');
+      discBtn.type = 'button';
+      discBtn.className = 'pill-btn conn-btn conn-btn-ghost';
+      discBtn.disabled = connBusy !== '';
+      discBtn.textContent = '断开已接';
+      discBtn.title = hasError ? '断开已接入且正常的配置，跳过格式异常文件' : '断开已接入的配置';
+      discBtn.onclick = () => connAction('disconnect', item.key, hasError ? { skip_invalid: true } : null);
+      btnGroup.append(discBtn);
+    }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'pill-btn conn-btn';
-    btn.disabled = connBusy !== '';
-    btn.textContent = connBusy === item.key ? '处理中…' : configured ? '断开' : '连接';
-    btn.onclick = () => connAction(configured ? 'disconnect' : 'connect', item.key);
-    foot.append(age, btn);
+    const nextAction = configured ? 'disconnect' : 'connect';
+    btn.disabled = connBusy !== '' || (nextAction === 'connect' && bundleBlocked);
+    btn.textContent = connBusy === item.key
+      ? '处理中…'
+      : configured ? '断开' : partial ? '补全接入' : hasError ? '重试' : '连接';
+    if (nextAction === 'connect' && bundleBlocked) {
+      btn.title = meta?.bundle_warning || '请先将应用移入「应用程序」文件夹';
+    }
+    btn.onclick = () => connAction(nextAction, item.key);
+    btnGroup.append(btn);
+    foot.append(age, btnGroup);
 
     row.append(head, hint, foot);
     return row;
@@ -836,7 +1012,26 @@ function renderConnPanel() {
   listEl.replaceChildren(...rows);
 
   const noteEl = el('conn-note');
-  noteEl.textContent = connNote || '监听 Hook 只上报脱敏状态：事件名、会话哈希、工具类别。不读取正文，不替你批准任何命令。';
+  const dismissEl = el('conn-note-dismiss');
+  if (connActionMsg) {
+    noteEl.textContent = connActionMsg.text;
+    noteEl.dataset.kind = connActionMsg.kind;
+    if (dismissEl) {
+      dismissEl.hidden = false;
+      dismissEl.onclick = () => {
+        connActionMsg = null;
+        renderConnPanel();
+      };
+    }
+  } else if (!connReachable) {
+    noteEl.textContent = '桥接暂不可达，正在重试…';
+    noteEl.dataset.kind = 'warn';
+    if (dismissEl) dismissEl.hidden = true;
+  } else {
+    noteEl.textContent = '监听 Hook 只上报脱敏状态：事件名、会话哈希、工具类别。不读取正文，不替你批准任何命令。';
+    noteEl.dataset.kind = '';
+    if (dismissEl) dismissEl.hidden = true;
+  }
 
   const uninstallBtn = el('conn-uninstall');
   uninstallBtn.disabled = connBusy !== '';
@@ -850,6 +1045,8 @@ function renderConnPanel() {
     }
     connAction('uninstall');
   };
+
+  syncConnPanelHeight();
 }
 
 function selectDrawerAgent(key) {
@@ -1086,6 +1283,11 @@ function bindControls() {
   resizeHandleEl.addEventListener('pointerup', endResizeDrag);
   resizeHandleEl.addEventListener('pointercancel', endResizeDrag);
   resizeHandleEl.addEventListener('lostpointercapture', endResizeDrag);
+  dragCancelFns.push(() => {
+    if (!resizeDrag) return;
+    resizeDrag = null;
+    scheduleSavePrefs();
+  });
 }
 
 mountColony();

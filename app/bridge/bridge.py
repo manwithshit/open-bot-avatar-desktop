@@ -10,6 +10,7 @@ Runs from the bundled relocatable Python runtime; no system Python needed.
 """
 import argparse
 import atexit
+import fcntl
 import json
 import mimetypes
 import os
@@ -29,20 +30,26 @@ from hookcore.projection import (
     AGENTS, DEFAULT_PORT, EVENTS, PORT_FILE_NAME, TOOLS, is_allowed_host_bundle, support_dir,
 )
 from hookcore import manager
-from hookcore.provision import ensure_helper, remove_helper
+from hookcore.provision import (
+    bundle_location_warning, default_app_bundle, ensure_helper, is_stable_bundle_location, remove_helper,
+)
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 RANK = dict(idle=0, done=1, thinking=2, working=3, blocked=4, waiting=5)
+BRIDGE_LOCK_NAME = "bridge.lock"
 
 
 class Bridge:
-    def __init__(self, clock=time.monotonic, dwell=1.8, done=8, stale=300):
-        self.clock, self.dwell, self.done, self.stale = clock, dwell, done, stale
+    def __init__(self, clock=time.monotonic, dwell=1.8, done=8, stale=300, host_ttl=1800):
+        self.clock, self.dwell, self.done, self.stale, self.host_ttl = clock, dwell, done, stale, host_ttl
         self.changed = threading.Condition()
         self.sessions = {}
         self.legacy_events = deque(maxlen=36)
         self.seq = 0
-        self.activity = {agent: {"count": 0, "last_ts": None, "last_host_bundle_id": None} for agent in AGENTS}
+        self.activity = {
+            agent: {"count": 0, "last_ts": None, "last_host_bundle_id": None, "last_host_at": None}
+            for agent in AGENTS
+        }
 
     def _advance(self):
         now = self.clock()
@@ -83,10 +90,17 @@ class Bridge:
             if active:
                 top = max(active, key=lambda x: (RANK[x["state"]], x["order"]))
                 return {"agent": agent, "active": True, "bundle_id": top.get("host_bundle_id")}
+            act = self.activity[agent]
+            bid = act["last_host_bundle_id"]
+            last_at = act["last_host_at"]
+            if bid is not None and last_at is not None and (self.clock() - last_at) > self.host_ttl:
+                bid = None
+                act["last_host_bundle_id"] = None
+                act["last_host_at"] = None
             return {
                 "agent": agent,
                 "active": False,
-                "bundle_id": self.activity[agent]["last_host_bundle_id"],
+                "bundle_id": bid,
             }
 
     def put(self, data, host_bundle_id=None):
@@ -122,10 +136,12 @@ class Bridge:
             if valid_bundle:
                 item["host_bundle_id"] = valid_bundle
                 act["last_host_bundle_id"] = valid_bundle
+                act["last_host_at"] = now
             elif event != "SessionStart" and item.get("host_bundle_id") is None:
                 # Active session with unknown/headless origin clears stale idle fallback
                 # so double-clicking won't silently focus an unrelated client.
                 act["last_host_bundle_id"] = None
+                act["last_host_at"] = None
             if agent == "workbuddy":
                 self.legacy_events.append(dict(seq=self.seq, ts=int(time.time()*1000), session_hash=sid,
                                                event=event, tool_name=tool, is_error=error))
@@ -212,10 +228,14 @@ class Handler(BaseHTTPRequestHandler):
                     if agent not in AGENTS:
                         return self.reply(400)
                     if self.path == "/admin/connect":
-                        ensure_helper()
+                        bundle = getattr(self.server, "app_bundle", None)
+                        warning = bundle_location_warning(bundle)
+                        if warning:
+                            return self.reply(409, json.dumps({"error": warning, "code": "ephemeral_bundle"}).encode())
+                        ensure_helper(app_bundle=bundle)
                         out = manager.install(agent)
                     else:
-                        out = manager.uninstall(agent)
+                        out = manager.uninstall(agent, skip_invalid=bool(data.get("skip_invalid")))
             except Exception as exc:
                 return self.reply(500, json.dumps({"error": str(exc)}).encode())
             return self.reply(200, json.dumps(out).encode())
@@ -248,6 +268,14 @@ class Handler(BaseHTTPRequestHandler):
                     "last_event_ts": act["last_ts"],
                     "last_event_age_ms": (now_ms - act["last_ts"]) if act["last_ts"] else None,
                 }
+            bundle = getattr(self.server, "app_bundle", None)
+            warning = bundle_location_warning(bundle)
+            out["_meta"] = {
+                "bundle_path": str(bundle or default_app_bundle()),
+                "bundle_stable": warning is None,
+                "bundle_warning": warning,
+                "home": str(Path.home()),
+            }
             return self.reply(200, json.dumps(out).encode())
         if path == "/events":
             self.send_response(200)
@@ -278,6 +306,24 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, body, mimetypes.guess_type(str(file))[0] or "text/plain")
 
 
+def acquire_bridge_lock():
+    directory = support_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / BRIDGE_LOCK_NAME
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    return fd
+
+
 def publish_port_file(port):
     directory = support_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -293,11 +339,11 @@ def remove_port_file():
         target = support_dir() / PORT_FILE_NAME
         if json.loads(target.read_bytes()).get("pid") == os.getpid():
             target.unlink()
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
-def server(port):
+def server(port, app_bundle=None):
     """Bind the preferred port, or fall back to an isolated ephemeral port."""
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -306,6 +352,7 @@ def server(port):
             raise
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.bridge = Bridge()
+    httpd.app_bundle = app_bundle
     return httpd
 
 
@@ -314,11 +361,18 @@ def main():
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-port-file", action="store_true")
     args = parser.parse_args()
+    lock_fd = None
+    if not args.no_port_file:
+        lock_fd = acquire_bridge_lock()
+        if lock_fd is None:
+            sys.stderr.write("OpenBotAvatar bridge is already running for this support directory.\n")
+            sys.stderr.flush()
+            sys.exit(17)
     httpd = server(args.port)
     port = httpd.server_port
     if not args.no_port_file:
         publish_port_file(port)
-        if (support_dir() / "helper" / "avatar-hook").is_file():
+        if (support_dir() / "helper" / "avatar-hook").is_file() and is_stable_bundle_location():
             ensure_helper()
         atexit.register(remove_port_file)
 
@@ -345,6 +399,11 @@ def main():
     finally:
         if not args.no_port_file:
             remove_port_file()
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
         httpd.server_close()
 
 

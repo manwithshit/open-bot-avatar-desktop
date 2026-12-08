@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 
 APP_NAME="OpenBotAvatar"
-VERSION="1.0.3"
+VERSION="1.0.4"
 BUNDLE_ID="dev.openbotavatar.desktop"
 OUT="$ROOT/build/out"
 APP="$OUT/$APP_NAME.app"
@@ -35,7 +35,7 @@ rm -rf "$STAGE/python/include" "$STAGE/python/share" \
        "$STAGE/python/lib/python3.12/config-3.12-darwin" \
        "$STAGE/python/lib/libtcl8.6.dylib" "$STAGE/python/lib/libtk8.6.dylib" \
        "$STAGE/python/lib/tcl8" "$STAGE/python/lib/tcl8.6" "$STAGE/python/lib/tk8.6" \
-       "$STAGE/python/lib/itcl4.2.4" "$STAGE/python/lib/pkgconfig" 2>/dev/null || true
+       "$STAGE/python/lib/itcl4.2.4" "$STAGE/python/lib/thread2.8.9" "$STAGE/python/lib/pkgconfig" 2>/dev/null || true
 rm -f "$STAGE/python/lib/python3.12/lib-dynload/_tkinter.cpython-312-darwin.so" 2>/dev/null || true
 rm -f "$STAGE/python/bin/pip3" "$STAGE/python/bin/pip3.12" "$STAGE/python/bin/idle3" "$STAGE/python/bin/idle3.12" \
       "$STAGE/python/bin/2to3" "$STAGE/python/bin/2to3-3.12" "$STAGE/python/bin/python3-config" "$STAGE/python/bin/python3.12-config" 2>/dev/null || true
@@ -44,13 +44,14 @@ find "$STAGE/python" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev
 echo "== 3/6 assemble app bundle =="
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -target arm64-apple-macos13.0 -O "$ROOT/app/Companion.swift" -o "$APP/Contents/MacOS/$APP_NAME"
+swiftc -target arm64-apple-macos13.0 -O -warnings-as-errors "$ROOT/app/Companion.swift" -o "$APP/Contents/MacOS/$APP_NAME"
 cp -R "$STAGE/python" "$APP/Contents/Resources/runtime"
 mkdir -p "$APP/Contents/Resources/hookcore" "$APP/Contents/Resources/bridge" "$APP/Contents/Resources/web" "$APP/Contents/Resources/licenses"
 cp "$ROOT/app/hookcore/"*.py "$APP/Contents/Resources/hookcore/"
 cp "$ROOT/app/bridge/"*.py "$APP/Contents/Resources/bridge/"
 cp "$ROOT/app/web/"* "$APP/Contents/Resources/web/"
 cp "$ROOT/licenses/"* "$APP/Contents/Resources/licenses/"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/LICENSE"
 cp "$ROOT/upstream/packages/core/LICENSE" "$APP/Contents/Resources/licenses/UPSTREAM-CORE-MIT-LICENSE" 2>/dev/null || true
 
 ART="$STAGE/installer"

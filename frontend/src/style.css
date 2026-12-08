@@ -243,8 +243,8 @@ body.names-hidden .sprite.dragging .nametag {
 /* Corner Resize Handle */
 #resize-handle {
   position: fixed;
-  right: 8px;
-  bottom: 8px;
+  right: calc(8px + var(--handle-rx, 0px));
+  bottom: calc(8px + var(--handle-by, 0px));
   width: 24px;
   height: 24px;
   border-radius: 8px;
@@ -284,7 +284,7 @@ body.conn-open #resize-handle {
   position: fixed;
   left: 50%;
   bottom: 6px;
-  transform: translateX(-50%) translateY(6px);
+  transform: translateX(calc(-50% + var(--hud-dx, 0px))) translateY(calc(6px - var(--hud-dy, 0px)));
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -306,7 +306,7 @@ body.drawer-open #hud,
 body.conn-open #hud {
   opacity: 1;
   pointer-events: auto;
-  transform: translateX(-50%) translateY(0);
+  transform: translateX(calc(-50% + var(--hud-dx, 0px))) translateY(calc(0px - var(--hud-dy, 0px)));
 }
 
 #hud button {
@@ -314,7 +314,7 @@ body.conn-open #hud {
   background: transparent;
   color: #e6e1ef;
   font: 500 11px/1.2 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-  padding: 4px 7px;
+  padding: 4px 5.5px;
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
@@ -346,7 +346,7 @@ body.conn-open #hud {
 .scale-control input[type="range"] {
   -webkit-appearance: none;
   appearance: none;
-  width: 54px;
+  width: 44px;
   height: 4px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.22);
@@ -641,7 +641,7 @@ body.conn-open #hud {
   left: 16px;
   right: 16px;
   bottom: calc(var(--stage-h) + 6px);
-  height: 212px;
+  min-height: 212px;
   max-width: 728px;
   margin: 0 auto;
   padding: 10px 12px;
@@ -659,6 +659,20 @@ body.conn-open #hud {
 }
 
 #conn-panel[hidden] {
+  display: none;
+}
+
+.conn-banner {
+  padding: 6px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 198, 92, 0.45);
+  background: rgba(255, 184, 66, 0.14);
+  color: #ffd98a;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.conn-banner[hidden] {
   display: none;
 }
 
@@ -721,6 +735,18 @@ body.conn-open #hud {
   background: rgba(56, 160, 106, 0.16);
 }
 
+.conn-badge[data-state="warn"] {
+  border-color: rgba(255, 198, 92, 0.52);
+  color: #ffd98a;
+  background: rgba(255, 184, 66, 0.15);
+}
+
+.conn-badge[data-state="err"] {
+  border-color: rgba(255, 134, 120, 0.55);
+  color: #ffb0a6;
+  background: rgba(255, 102, 86, 0.16);
+}
+
 .conn-hint {
   margin: 0;
   font-size: 9.5px;
@@ -729,6 +755,14 @@ body.conn-open #hud {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.conn-hint[data-state="warn"] {
+  color: #f3c978;
+}
+
+.conn-hint[data-state="err"] {
+  color: #ffaaa0;
 }
 
 .conn-row-foot {
@@ -748,11 +782,66 @@ body.conn-open #hud {
   padding: 3px 12px;
 }
 
+.conn-row-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.conn-btn-ghost {
+  padding: 3px 8px;
+  color: #b7b1c6;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.conn-note-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 16px;
+}
+
 .conn-note {
   margin: 0;
+  flex: 1;
   font-size: 9.5px;
   line-height: 1.3;
   color: #9d97ad;
+}
+
+.conn-note[data-kind="ok"] {
+  color: #a3e5c2;
+}
+
+.conn-note[data-kind="warn"] {
+  color: #ffd98a;
+}
+
+.conn-note[data-kind="error"] {
+  color: #ffb0a6;
+}
+
+.conn-note-dismiss {
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: #d6d0e4;
+  border-radius: 999px;
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  font-size: 11px;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.conn-note-dismiss:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.conn-note-dismiss[hidden] {
+  display: none;
 }
 
 #conn-uninstall[data-armed="true"] {

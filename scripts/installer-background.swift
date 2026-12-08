@@ -35,8 +35,10 @@ path.line(to: NSPoint(x: 346, y: y))
 path.line(to: NSPoint(x: 334, y: y - 10))
 color(0x34756C).setStroke()
 path.stroke()
-centerText("复制完成后，推出磁盘映像，从「应用程序」打开。", top: 303,
-           size: 13, weight: .regular, ink: 0x4A665E)
+centerText("复制完成后，推出磁盘映像，从「应用程序」打开。", top: 292,
+           size: 13, weight: .medium, ink: 0x34554F)
+centerText("仅支持 Apple Silicon · macOS 13+ · 首次被拦截请至「系统设置 → 隐私与安全性 → 仍要打开」", top: 317,
+           size: 11, weight: .regular, ink: 0x5B736C)
 graphics.flushGraphics()
 bitmap.size = NSSize(width: width, height: height)
 try bitmap.representation(using: .tiff, properties: [:])!

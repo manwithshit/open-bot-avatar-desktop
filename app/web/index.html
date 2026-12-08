@@ -41,8 +41,12 @@
           <button type="button" id="close-conn" class="pill-btn" aria-label="关闭接入面板">收起</button>
         </div>
       </div>
+      <div id="conn-bundle-warn" class="conn-banner" hidden role="alert"></div>
       <div id="conn-list"></div>
-      <p id="conn-note" class="conn-note"></p>
+      <div id="conn-note-bar" class="conn-note-bar">
+        <p id="conn-note" class="conn-note"></p>
+        <button type="button" id="conn-note-dismiss" class="conn-note-dismiss" hidden aria-label="关闭提示">×</button>
+      </div>
     </aside>
 
     <section id="colony" aria-label="多 Agent 自由小聚落"></section>

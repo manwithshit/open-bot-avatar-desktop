@@ -15,10 +15,15 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import tempfile
 import time
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python <3.11 fallback
+    tomllib = None
 
 from .projection import AGENTS, support_dir
 
@@ -100,17 +105,50 @@ def build_snippet(agent, helper):
     return {"hooks": rules}
 
 
+def _nonempty_env(name):
+    val = os.environ.get(name, "").strip()
+    return val or None
+
+
 def default_targets(home=None):
     home = Path(home) if home else Path.home()
     cfg = load_config(home)
+
+    # WorkBuddy Desktop (~/.workbuddy/settings.json) + standalone CodeBuddy/WorkBuddy CLI (~/.codebuddy/settings.json)
+    wb_override = cfg.get("workbuddyConfigDir")
+    if isinstance(wb_override, str) and wb_override.strip():
+        wb_path = Path(wb_override).expanduser() / "settings.json"
+        wb_extra = []
+    else:
+        wb_dir = home / ".workbuddy"
+        cb_dir = home / ".codebuddy"
+        if cb_dir.is_dir() and not wb_dir.is_dir():
+            wb_path = cb_dir / "settings.json"
+            wb_extra = []
+        else:
+            wb_path = wb_dir / "settings.json"
+            wb_extra = [cb_dir / "settings.json"] if cb_dir.is_dir() else []
+
+    # Claude Code: config override -> CLAUDE_CONFIG_DIR -> ~/.claude
+    cl_dir = cfg.get("claudeConfigDir") or _nonempty_env("CLAUDE_CONFIG_DIR")
+    cl_path = Path(cl_dir).expanduser() / "settings.json" if isinstance(cl_dir, str) and cl_dir \
+        else home / ".claude" / "settings.json"
+
+    # Codex: config override -> CODEX_HOME -> ~/.codex
+    cx_dir = cfg.get("codexConfigDir") or _nonempty_env("CODEX_HOME")
+    cx_path = Path(cx_dir).expanduser() / "hooks.json" if isinstance(cx_dir, str) and cx_dir \
+        else home / ".codex" / "hooks.json"
+
+    # Antigravity: config override -> ~/.gemini/config
     agy_dir = cfg.get("antigravityConfigDir")
     agy_path = Path(agy_dir).expanduser() / "hooks.json" if isinstance(agy_dir, str) and agy_dir \
         else home / ".gemini" / "config" / "hooks.json"
+
     return {
-        "workbuddy": {"path": home / ".workbuddy/settings.json", "format": "hooks", "remove_if_empty": False},
-        "claude": {"path": home / ".claude/settings.json", "format": "hooks", "remove_if_empty": False},
-        "codex": {"path": home / ".codex/hooks.json", "format": "hooks", "remove_if_empty": True},
-        "antigravity": {"path": agy_path, "format": "antigravity", "remove_if_empty": True, "t3": True},
+        "workbuddy": {"path": wb_path, "extra_paths": wb_extra, "format": "hooks", "remove_if_empty": False},
+        "claude": {"path": cl_path, "extra_paths": [], "format": "hooks", "remove_if_empty": False},
+        "codex": {"path": cx_path, "extra_paths": [], "format": "hooks", "remove_if_empty": True},
+        "antigravity": {"path": agy_path, "extra_paths": [], "format": "antigravity", "remove_if_empty": True, "t3": True},
     }
 
 
@@ -364,32 +402,208 @@ def _is_installed(cfg, snippet, fmt, agent):
     return True
 
 
-def _install_one(path, agent, fmt, remove_if_empty, helper):
+def _codex_hooks_disabled(toml_path):
+    """Detect Codex hook disablement via tomllib ([features].hooks / codex_hooks = false)."""
+    try:
+        if not toml_path.is_file() or toml_path.stat().st_size > 512 * 1024:
+            return False
+        raw = toml_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if tomllib is not None:
+        try:
+            doc = tomllib.loads(raw)
+            if isinstance(doc, dict):
+                if doc.get("codex_hooks") is False or doc.get("hooks") is False:
+                    return True
+                features = doc.get("features")
+                if isinstance(features, dict) and (
+                    features.get("hooks") is False or features.get("codex_hooks") is False
+                ):
+                    return True
+                return False
+        except Exception:
+            pass
+    in_features = False
+    for raw_line in raw.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_features = line[1:-1].strip() == "features"
+            continue
+        if re.match(r"^codex_hooks\s*=\s*false\b", line):
+            return True
+        if in_features and re.match(r"^hooks\s*=\s*false\b", line):
+            return True
+    return False
+
+
+def _detect_disabled_reasons(path, cfg, fmt, agent):
+    reasons = []
+    if isinstance(cfg, dict):
+        if agent in ("claude", "workbuddy") and cfg.get("disableAllHooks") is True:
+            reasons.append("配置中 disableAllHooks 为 true，Hook 不会触发")
+        elif fmt == "antigravity":
+            existing = cfg.get(HOOK_NAME)
+            if cfg.get("enabled") is False or (isinstance(existing, dict) and existing.get("enabled") is False):
+                reasons.append("配置中 enabled 为 false，Hook 处于停用状态")
+    if agent == "codex" and _codex_hooks_disabled(path.parent / "config.toml"):
+        reasons.append("config.toml 中已禁用 Hooks（[features] hooks / codex_hooks = false）")
+    return reasons
+
+
+def _verify_unchanged_snapshot(item):
+    path = item["path"]
+    if path.is_symlink():
+        raise ValueError(f"配置文件变为符号链接，已中止写入：{path}")
+    if item["existed"]:
+        if not path.exists() or path.read_bytes() != item["orig_bytes"]:
+            raise RuntimeError(f"配置文件在提交前已被外部修改，已中止操作：{path}")
+    else:
+        if path.exists():
+            raise RuntimeError(f"配置文件在提交前已被外部创建，已中止操作：{path}")
+
+
+def _restore_item(item):
+    path = item["path"]
+    if item["existed"] and item["orig_bytes"] is not None:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp.write(item["orig_bytes"])
+            os.fchmod(tmp.fileno(), item["orig_mode"])
+            tmp_path = Path(tmp.name)
+        os.replace(tmp_path, path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _prepare_install_target(path, agent, fmt, snippet):
     if path.is_symlink():
         raise ValueError(f"保留现有符号链接，未修改 {path}")
-    snippet = build_snippet(agent, helper)
-    backup = _ensure_backup(path)
+    existed = path.exists()
+    orig_bytes = path.read_bytes() if existed else None
+    orig_mode = (path.stat().st_mode & 0o777) if existed else 0o644
     cfg = _load_json_or_empty(path)
     changed = _merge_snippet(cfg, snippet, fmt, agent)
-    if changed or not path.exists():
-        _atomic_write_json(path, cfg)
-    return {"path": str(path), "installed": True, "changed": changed,
-            "backup": str(backup) if backup else None}
+    return {
+        "path": path,
+        "existed": existed,
+        "orig_bytes": orig_bytes,
+        "orig_mode": orig_mode,
+        "cfg": cfg,
+        "changed": changed,
+    }
 
 
-def _uninstall_one(path, agent, fmt, remove_if_empty):
-    changed = False
-    removed_file = False
-    if path.exists() and not path.is_symlink():
-        cfg = _load_json_or_empty(path)
-        if _remove_ours(cfg, fmt, agent):
-            changed = True
-            if remove_if_empty and cfg == {}:
-                path.unlink()
-                removed_file = True
-            else:
-                _atomic_write_json(path, cfg)
-    return {"path": str(path), "changed": changed, "removed_file": removed_file}
+def _commit_prepared_targets(prepared):
+    """Write all pre-validated targets atomically; preserve backups if any rollback fails."""
+    written = []
+    created_backups = {}
+    results = []
+    try:
+        for item in prepared:
+            path = item["path"]
+            _verify_unchanged_snapshot(item)
+            had_backup = bool(_find_backups(path))
+            backup = _ensure_backup(path)
+            if backup and not had_backup:
+                created_backups[path] = backup
+            if item["changed"] or not item["existed"]:
+                _atomic_write_json(path, item["cfg"], default_mode=item["orig_mode"])
+                written.append(item)
+            results.append({
+                "path": str(path),
+                "installed": True,
+                "changed": item["changed"],
+                "backup": str(backup) if backup else None,
+            })
+        return results
+    except Exception as exc:
+        rollback_ok = set()
+        rollback_failed = []
+        for item in reversed(written):
+            path = item["path"]
+            try:
+                _restore_item(item)
+                rollback_ok.add(path)
+            except OSError as rb_err:
+                bak = created_backups.get(path) or (_find_backups(path)[0] if _find_backups(path) else None)
+                rollback_failed.append((str(path), str(bak) if bak else None, str(rb_err)))
+        # Only delete backups created in this batch for files that were never written or rolled back cleanly.
+        written_paths = {item["path"] for item in written}
+        for path, bak in list(created_backups.items()):
+            if path not in written_paths or path in rollback_ok:
+                try:
+                    bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if rollback_failed:
+            details = "; ".join(
+                f"{p}（备份保留在 {b}）" if b else f"{p}（回滚失败：{e}）"
+                for p, b, e in rollback_failed
+            )
+            raise RuntimeError(f"写入失败且部分文件未能自动回滚：{details}；原始错误：{exc}") from exc
+        raise
+
+
+def _prepare_uninstall_target(path, agent, fmt, remove_if_empty):
+    existed = path.exists() and not path.is_symlink()
+    if not existed:
+        return {
+            "path": path,
+            "existed": False,
+            "orig_bytes": None,
+            "orig_mode": 0o644,
+            "cfg": {},
+            "changed": False,
+            "remove_file": False,
+        }
+    orig_bytes = path.read_bytes()
+    orig_mode = path.stat().st_mode & 0o777
+    cfg = _load_json_or_empty(path)
+    changed = _remove_ours(cfg, fmt, agent)
+    remove_file = bool(changed and remove_if_empty and cfg == {})
+    return {
+        "path": path,
+        "existed": True,
+        "orig_bytes": orig_bytes,
+        "orig_mode": orig_mode,
+        "cfg": cfg,
+        "changed": changed,
+        "remove_file": remove_file,
+    }
+
+
+def _commit_prepared_uninstalls(prepared):
+    """Apply pre-validated uninstalls atomically; roll back prior changes on failure."""
+    written = []
+    results = []
+    try:
+        for item in prepared:
+            path = item["path"]
+            if item["changed"]:
+                _verify_unchanged_snapshot(item)
+                if item["remove_file"]:
+                    path.unlink()
+                else:
+                    _atomic_write_json(path, item["cfg"], default_mode=item["orig_mode"])
+                written.append(item)
+            results.append({
+                "path": str(path),
+                "changed": item["changed"],
+                "removed_file": item["remove_file"],
+            })
+        return results
+    except Exception as exc:
+        rollback_failed = []
+        for item in reversed(written):
+            try:
+                _restore_item(item)
+            except OSError as rb_err:
+                rollback_failed.append(f"{item['path']}（{rb_err}）")
+        if rollback_failed:
+            raise RuntimeError(f"断开失败且未能自动回滚：{'; '.join(rollback_failed)}；原始错误：{exc}") from exc
+        raise
 
 
 def install(agent, home=None):
@@ -397,38 +611,151 @@ def install(agent, home=None):
         raise ValueError(f"unknown agent {agent}")
     spec = default_targets(home)[agent]
     helper = helper_path(home)
-    result = _install_one(spec["path"], agent, spec["format"], spec["remove_if_empty"], helper)
+    snippet = build_snippet(agent, helper)
+
+    # Phase 1: pre-validate primary + all extra/T3 writable targets in memory before writing anything.
+    prepared = [_prepare_install_target(spec["path"], agent, spec["format"], snippet)]
+    extra_plan = []
+    for extra_path in spec.get("extra_paths", []):
+        if extra_path.is_symlink():
+            extra_plan.append(("symlink", extra_path))
+            continue
+        if not extra_path.parent.exists():
+            continue
+        prepared.append(_prepare_install_target(extra_path, agent, spec["format"], snippet))
+        extra_plan.append(("write", len(prepared) - 1))
+
+    t3_plan = []
     if spec.get("t3"):
-        result["t3"] = []
         for t3_path in discover_t3_hook_paths(home):
             if t3_path.is_symlink():
-                result["t3"].append({"path": str(t3_path), "action": f"kept symlink -> {os.readlink(t3_path)}"})
+                t3_plan.append(("symlink", t3_path))
                 continue
             if not t3_path.parent.exists():
                 continue
-            entry = _install_one(t3_path, agent, spec["format"], spec["remove_if_empty"], helper)
-            entry["action"] = "merged" if entry["changed"] else "already current"
-            result["t3"].append(entry)
+            prepared.append(_prepare_install_target(t3_path, agent, spec["format"], snippet))
+            t3_plan.append(("write", len(prepared) - 1))
+
+    # Phase 2: commit atomically with rollback if any write fails.
+    committed = _commit_prepared_targets(prepared)
+    result = committed[0]
+    if extra_plan:
+        result["extra"] = []
+        for kind, ref in extra_plan:
+            if kind == "symlink":
+                result["extra"].append({"path": str(ref), "action": f"kept symlink -> {os.readlink(ref)}"})
+            else:
+                entry = committed[ref]
+                entry["action"] = "merged" if entry["changed"] else "already current"
+                result["extra"].append(entry)
+    if spec.get("t3"):
+        result["t3"] = []
+        for kind, ref in t3_plan:
+            if kind == "symlink":
+                result["t3"].append({"path": str(ref), "action": f"kept symlink -> {os.readlink(ref)}"})
+            else:
+                entry = committed[ref]
+                entry["action"] = "merged" if entry["changed"] else "already current"
+                result["t3"].append(entry)
     return result
 
 
-def uninstall(agent, home=None):
+def uninstall(agent, home=None, skip_invalid=False):
     if agent not in AGENTS:
         raise ValueError(f"unknown agent {agent}")
     spec = default_targets(home)[agent]
-    result = _uninstall_one(spec["path"], agent, spec["format"], spec["remove_if_empty"])
+
+    prepared = []
+    skipped = []
+
+    def plan_one(target_path, remove_if_empty):
+        try:
+            prepared.append(_prepare_uninstall_target(target_path, agent, spec["format"], remove_if_empty))
+            return ("write", len(prepared) - 1)
+        except ValueError as exc:
+            if not skip_invalid:
+                raise
+            skipped.append({"path": str(target_path), "error": str(exc)})
+            return ("skipped", (target_path, str(exc)))
+
+    primary_ref = plan_one(spec["path"], spec["remove_if_empty"])
+
+    extra_plan = []
+    if spec.get("extra_paths"):
+        for extra_path in spec["extra_paths"]:
+            if extra_path.is_symlink():
+                extra_plan.append(("symlink", extra_path))
+                continue
+            if extra_path.exists():
+                remove_empty = not _find_backups(extra_path)
+                extra_plan.append(plan_one(extra_path, remove_empty))
+
+    t3_plan = []
     if spec.get("t3"):
-        result["t3"] = []
         for t3_path in discover_t3_hook_paths(home):
             if t3_path.is_symlink():
                 # Installation never creates T3 symlinks; their owner manages them.
-                result["t3"].append({"path": str(t3_path), "action": "kept existing symlink"})
+                t3_plan.append(("symlink", t3_path))
                 continue
             if t3_path.exists():
-                entry = _uninstall_one(t3_path, agent, spec["format"], True)
+                t3_plan.append(plan_one(t3_path, True))
+
+    committed = _commit_prepared_uninstalls(prepared)
+    if primary_ref[0] == "write":
+        result = committed[primary_ref[1]]
+    else:
+        result = {"path": str(spec["path"]), "changed": False, "removed_file": False, "skipped_error": primary_ref[1][1]}
+
+    if spec.get("extra_paths"):
+        result["extra"] = []
+        for kind, ref in extra_plan:
+            if kind == "symlink":
+                result["extra"].append({"path": str(ref), "action": "kept existing symlink"})
+            elif kind == "skipped":
+                result["extra"].append({"path": str(ref[0]), "action": "skipped invalid json", "error": ref[1]})
+            else:
+                entry = committed[ref]
+                entry["action"] = "cleaned" if entry["changed"] else "unchanged"
+                result["extra"].append(entry)
+    if spec.get("t3"):
+        result["t3"] = []
+        for kind, ref in t3_plan:
+            if kind == "symlink":
+                result["t3"].append({"path": str(ref), "action": "kept existing symlink"})
+            elif kind == "skipped":
+                result["t3"].append({"path": str(ref[0]), "action": "skipped invalid json", "error": ref[1]})
+            else:
+                entry = committed[ref]
                 entry["action"] = "cleaned" if entry["changed"] else "unchanged"
                 result["t3"].append(entry)
+    if skipped:
+        result["skipped"] = skipped
     return result
+
+
+def _inspect_target(path, snippet, fmt, agent):
+    is_link = path.is_symlink()
+    exists = path.exists() or is_link
+    installed = False
+    parse_error = None
+    disabled = []
+    if path.exists():
+        try:
+            cfg = _load_json_or_empty(path)
+            installed = _is_installed(cfg, snippet, fmt, agent)
+            disabled = _detect_disabled_reasons(path, cfg, fmt, agent)
+        except (ValueError, OSError) as exc:
+            parse_error = str(exc)
+    else:
+        disabled = _detect_disabled_reasons(path, None, fmt, agent)
+    return {
+        "path": str(path),
+        "exists": exists,
+        "symlink": os.readlink(path) if is_link else None,
+        "installed": installed,
+        "disabled": disabled,
+        "error": parse_error,
+    }
 
 
 def status(agent, home=None):
@@ -437,27 +764,64 @@ def status(agent, home=None):
     spec = default_targets(home)[agent]
     path = spec["path"]
     snippet = build_snippet(agent, helper_path(home))
-    installed = False
-    parse_error = None
-    if path.exists():
-        try:
-            installed = _is_installed(_load_json_or_empty(path), snippet, spec["format"], agent)
-        except (ValueError, OSError) as exc:
-            parse_error = str(exc)
+    primary = _inspect_target(path, snippet, spec["format"], agent)
+
+    extra_paths = list(spec.get("extra_paths", []))
+    extra_infos = [_inspect_target(p, snippet, spec["format"], agent) for p in extra_paths]
+    t3_paths = discover_t3_hook_paths(home) if spec.get("t3") else []
+    t3_infos = [_inspect_target(p, snippet, spec["format"], agent) for p in t3_paths]
+
+    # Include all targets whose parent dirs exist (including symlinks) so unhooked symlinks never report false-positive installed=True.
+    managed_targets = [primary]
+    for p, info in zip(extra_paths, extra_infos):
+        if p.parent.is_dir() or info["exists"]:
+            managed_targets.append(info)
+    for p, info in zip(t3_paths, t3_infos):
+        if p.parent.is_dir() or info["exists"]:
+            managed_targets.append(info)
+
+    all_installed = all(t["installed"] for t in managed_targets)
+    any_installed = any(t["installed"] for t in managed_targets)
+    disabled_reasons = []
+    warnings = []
+    first_error = primary["error"]
+    for info in [primary, *extra_infos, *t3_infos]:
+        for reason in info["disabled"]:
+            if reason not in disabled_reasons:
+                disabled_reasons.append(reason)
+            if reason not in warnings:
+                warnings.append(reason)
+        if info["symlink"] is not None and not info["installed"]:
+            msg = f"软链接指向的配置尚未接入（已保留软链未改写）：{info['path']}"
+            if msg not in warnings:
+                warnings.append(msg)
+        if info["error"] and not first_error:
+            first_error = info["error"]
+    disabled_by_config = bool(disabled_reasons)
+    detected = (
+        path.parent.is_dir()
+        or path.exists()
+        or any(p.parent.is_dir() or p.exists() for p in (*extra_paths, *t3_paths))
+    )
+
     entry = {
         "path": str(path),
+        "paths": [str(path), *[str(p) for p in extra_paths], *[str(p) for p in t3_paths]],
         "exists": path.exists(),
-        "installed": installed,
+        "detected": detected,
+        "installed": all_installed,
+        "any_installed": any_installed,
+        "partial": any_installed and not all_installed,
+        "disabled_by_config": disabled_by_config,
+        "warnings": warnings,
         "backups": [str(p) for p in _find_backups(path)],
     }
-    if parse_error:
-        entry["error"] = parse_error
+    if first_error:
+        entry["error"] = first_error
+    if extra_infos:
+        entry["extra"] = extra_infos
     if spec.get("t3"):
-        entry["t3"] = [
-            {"path": str(p), "exists": p.exists() or p.is_symlink(),
-             "symlink": os.readlink(p) if p.is_symlink() else None}
-            for p in discover_t3_hook_paths(home)
-        ]
+        entry["t3"] = t3_infos
     return entry
 
 

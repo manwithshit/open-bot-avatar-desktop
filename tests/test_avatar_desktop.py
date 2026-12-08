@@ -396,11 +396,40 @@ class Zoo(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, "-BS", PROJECTION, "--agent", "claude"],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            self.assertEqual(proc.wait(timeout=0.5), 0)
+            self.assertEqual(proc.wait(timeout=0.8), 0)
             self.assertEqual(proc.communicate(), (b"", b""))
         finally:
             proc.kill()
             proc.wait()
+
+    def test_delayed_stdin_100ms_is_received(self):
+        with server(0) as httpd:
+            loop = threading.Thread(target=httpd.serve_forever, daemon=True)
+            loop.start()
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-BS", PROJECTION, "--agent", "claude"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=dict(os.environ, OPEN_BOT_AVATAR_PORT=str(httpd.server_port)),
+                )
+                try:
+                    time.sleep(0.10)
+                    out, err = proc.communicate(
+                        b'{"session_id":"slow-pipe","hook_event_name":"PreToolUse","tool_name":"Read"}',
+                        timeout=1.5,
+                    )
+                    self.assertEqual((proc.returncode, out, err), (0, b"", b""))
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                snap = httpd.bridge.snapshot()
+                self.assertEqual(snap["agents"]["claude"], {"state": "working", "tool": "Read", "sessions": 1})
+            finally:
+                httpd.shutdown()
+                loop.join()
 
 
 class HookManagement(unittest.TestCase):
@@ -546,6 +575,236 @@ class HookManagement(unittest.TestCase):
         remove(agy_cfg, agy_snippet)
         self.assertEqual(agy_cfg, {"user-linter": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "lint"}]}]}})
 
+    def test_codebuddy_cli_only_and_dual_workbuddy_targets(self):
+        # Case A: only ~/.codebuddy exists -> installs directly there without creating ~/.workbuddy.
+        with tempfile.TemporaryDirectory() as tmp_a:
+            home_a = Path(tmp_a)
+            (home_a / ".codebuddy").mkdir()
+            manager.install("workbuddy", home_a)
+            self.assertTrue((home_a / ".codebuddy/settings.json").is_file())
+            self.assertFalse((home_a / ".workbuddy").exists())
+            st_a = manager.status("workbuddy", home_a)
+            self.assertTrue(st_a["installed"])
+            self.assertEqual(st_a["path"], str(home_a / ".codebuddy/settings.json"))
+            manager.uninstall("workbuddy", home_a)
+            self.assertFalse(manager.status("workbuddy", home_a)["installed"])
+
+        # Case B: both ~/.workbuddy and ~/.codebuddy exist -> installs and uninstalls both.
+        (self.home / ".codebuddy").mkdir()
+        manager.install("workbuddy", self.home)
+        st = manager.status("workbuddy", self.home)
+        self.assertTrue(st["installed"])
+        self.assertFalse(st["partial"])
+        self.assertEqual(
+            st["paths"],
+            [str(self.home / ".workbuddy/settings.json"), str(self.home / ".codebuddy/settings.json")],
+        )
+        self.assertTrue((self.home / ".codebuddy/settings.json").is_file())
+        manager.uninstall("workbuddy", self.home)
+        self.assertFalse(manager.status("workbuddy", self.home)["installed"])
+        self.assertFalse((self.home / ".codebuddy/settings.json").exists())
+
+    def test_env_var_config_dirs_claude_and_codex(self):
+        custom_claude = self.home / "custom-claude"
+        custom_codex = self.home / "custom-codex"
+        custom_claude.mkdir()
+        custom_codex.mkdir()
+        old_cl = os.environ.get("CLAUDE_CONFIG_DIR")
+        old_cx = os.environ.get("CODEX_HOME")
+        os.environ["CLAUDE_CONFIG_DIR"] = str(custom_claude)
+        os.environ["CODEX_HOME"] = str(custom_codex)
+        try:
+            manager.install("claude", self.home)
+            manager.install("codex", self.home)
+            self.assertTrue((custom_claude / "settings.json").is_file())
+            self.assertTrue((custom_codex / "hooks.json").is_file())
+            self.assertFalse((self.home / ".claude/settings.json").exists())
+            self.assertFalse((self.home / ".codex/hooks.json").exists())
+            self.assertTrue(manager.status("claude", self.home)["installed"])
+            self.assertTrue(manager.status("codex", self.home)["installed"])
+            manager.uninstall("claude", self.home)
+            manager.uninstall("codex", self.home)
+            self.assertFalse((custom_codex / "hooks.json").exists())
+        finally:
+            if old_cl is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = old_cl
+            if old_cx is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = old_cx
+
+    def test_disabled_hook_flags_detected(self):
+        (self.home / ".claude/settings.json").write_text(json.dumps({"disableAllHooks": True}))
+        manager.install("claude", self.home)
+        cl_st = manager.status("claude", self.home)
+        self.assertTrue(cl_st["disabled_by_config"])
+        self.assertTrue(any("disableAllHooks" in w for w in cl_st["warnings"]))
+
+        manager.install("antigravity", self.home)
+        agy_path = self.home / ".gemini/config/hooks.json"
+        agy_cfg = json.loads(agy_path.read_text())
+        agy_cfg["open-bot-avatar"]["enabled"] = False
+        agy_path.write_text(json.dumps(agy_cfg))
+        agy_st = manager.status("antigravity", self.home)
+        self.assertTrue(agy_st["disabled_by_config"])
+        self.assertTrue(any("enabled" in w for w in agy_st["warnings"]))
+
+        (self.home / ".codex/config.toml").write_text("[features]\ncodex_hooks = false\n")
+        manager.install("codex", self.home)
+        cx_st = manager.status("codex", self.home)
+        self.assertTrue(cx_st["disabled_by_config"])
+        self.assertTrue(any("codex_hooks" in w or "hooks" in w for w in cx_st["warnings"]))
+
+        # Verify actual Codex CLI 0.173+ [features] hooks = false key is also detected.
+        (self.home / ".codex/config.toml").write_text("[features]\nhooks = false\n")
+        cx_st2 = manager.status("codex", self.home)
+        self.assertTrue(cx_st2["disabled_by_config"])
+
+    def test_symlink_to_unhooked_target_not_false_positive(self):
+        (self.home / ".codebuddy").mkdir()
+        unhooked = self.home / "external_codebuddy.json"
+        unhooked.write_text("{}")
+        cb_link = self.home / ".codebuddy/settings.json"
+        cb_link.symlink_to(unhooked)
+        manager.install("workbuddy", self.home)
+        self.assertTrue(cb_link.is_symlink())
+        self.assertEqual(json.loads(unhooked.read_text()), {})
+        st = manager.status("workbuddy", self.home)
+        self.assertFalse(st["installed"])
+        self.assertTrue(st["partial"])
+        self.assertTrue(any("软链接" in w for w in st["warnings"]))
+
+    def test_multi_target_uninstall_atomic_and_skip_invalid(self):
+        (self.home / ".codebuddy").mkdir()
+        manager.install("workbuddy", self.home)
+        wb_path = self.home / ".workbuddy/settings.json"
+        cb_path = self.home / ".codebuddy/settings.json"
+        wb_before = wb_path.read_text()
+        cb_path.write_text("{ broken json")
+
+        # Default atomic uninstall aborts without touching WorkBuddy.
+        with self.assertRaises(ValueError):
+            manager.uninstall("workbuddy", self.home)
+        self.assertEqual(wb_path.read_text(), wb_before)
+
+        # Explicit skip_invalid disconnects WorkBuddy cleanly and leaves broken CodeBuddy untouched.
+        out = manager.uninstall("workbuddy", self.home, skip_invalid=True)
+        self.assertTrue(out["changed"])
+        self.assertEqual(cb_path.read_text(), "{ broken json")
+        self.assertFalse(manager.status("workbuddy", self.home)["any_installed"])
+
+    def test_commit_concurrent_edit_and_backup_preserved_on_rollback_failure(self):
+        from unittest import mock
+
+        (self.home / ".codebuddy").mkdir()
+        wb_path = self.home / ".workbuddy/settings.json"
+        cb_path = self.home / ".codebuddy/settings.json"
+        wb_path.write_text(json.dumps({"userKey": 1}))
+        cb_path.write_text(json.dumps({"cliKey": 2}))
+
+        # 1. Concurrent edit between prepare and commit must abort without clobbering.
+        snippet = build_snippet("workbuddy", self.helper)
+        prepared = [manager._prepare_install_target(wb_path, "workbuddy", "hooks", snippet)]
+        wb_path.write_text(json.dumps({"userKey": 1, "concurrent": True}))
+        with self.assertRaises(RuntimeError):
+            manager._commit_prepared_targets(prepared)
+        self.assertEqual(json.loads(wb_path.read_text()), {"userKey": 1, "concurrent": True})
+
+        # 2. If second target fails AND first target rollback fails, first target's backup MUST survive.
+        wb_path.write_text(json.dumps({"userKey": 1}))
+        real_write = manager._atomic_write_json
+        calls = {"n": 0}
+
+        def fail_second(path, data, default_mode=0o644):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated disk full on second target")
+            return real_write(path, data, default_mode=default_mode)
+
+        with mock.patch.object(manager, "_atomic_write_json", side_effect=fail_second), \
+             mock.patch.object(manager, "_restore_item", side_effect=OSError("simulated rollback failure")):
+            with self.assertRaises(RuntimeError) as ctx:
+                manager.install("workbuddy", self.home)
+        self.assertIn("备份保留", str(ctx.exception))
+        backups = list(wb_path.parent.glob("settings.json.bak-avatar-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(json.loads(backups[0].read_text()), {"userKey": 1})
+
+    def test_ensure_helper_restores_lost_execute_bit(self):
+        from hookcore.provision import ensure_helper
+        fake_app = self.home / "OpenBotAvatar.app"
+        fake_app.mkdir()
+        helper = Path(ensure_helper(app_bundle=fake_app))
+        self.assertTrue(os.access(helper, os.X_OK))
+        os.chmod(helper, 0o644)
+        self.assertFalse(os.access(helper, os.X_OK))
+        ensure_helper(app_bundle=fake_app)
+        self.assertTrue(os.access(helper, os.X_OK))
+
+    def test_multi_target_install_aborts_before_touching_primary(self):
+        primary = self.home / ".gemini/config/hooks.json"
+        orig = {"other": {"Stop": []}}
+        primary.write_text(json.dumps(orig))
+        t3_cfg = self.home / ".t3/userdata/providers/antigravity/badhash/config"
+        t3_cfg.mkdir(parents=True)
+        (t3_cfg / "hooks.json").write_text("{ broken json")
+        with self.assertRaises(ValueError):
+            manager.install("antigravity", self.home)
+        # Primary file must remain completely untouched and have no orphan backup.
+        self.assertEqual(json.loads(primary.read_text()), orig)
+        self.assertEqual(list(primary.parent.glob("hooks.json.bak-avatar-*")), [])
+
+    def test_ephemeral_bundle_location_rejected_by_provision(self):
+        from hookcore.provision import bundle_location_warning, ensure_helper
+        self.assertIsNotNone(bundle_location_warning("/Volumes/桌宠小聚落 · 安装/OpenBotAvatar.app"))
+        self.assertIsNotNone(bundle_location_warning("/private/var/folders/xx/yy/T/AppTranslocation/1234/d/OpenBotAvatar.app"))
+        self.assertIsNone(bundle_location_warning("/Applications/OpenBotAvatar.app"))
+        with self.assertRaises(ValueError):
+            ensure_helper(app_bundle="/Volumes/DMG/OpenBotAvatar.app")
+
+    def test_helper_wrapper_works_with_empty_path_and_mismatched_home(self):
+        from hookcore.provision import ensure_helper
+        spaced_support = self.home / "Support With Spaces" / "OpenBotAvatar"
+        old_home_env = os.environ.get("OPEN_BOT_AVATAR_HOME")
+        os.environ["OPEN_BOT_AVATAR_HOME"] = str(spaced_support)
+        try:
+            # Build a fake .app layout pointing to sys.executable and repo projection.py
+            fake_app = self.home / "Apps With Spaces" / "OpenBotAvatar.app"
+            rt_bin = fake_app / "Contents/Resources/runtime/bin"
+            hc_dir = fake_app / "Contents/Resources/hookcore"
+            rt_bin.mkdir(parents=True)
+            hc_dir.mkdir(parents=True)
+            (rt_bin / "python3").symlink_to(sys.executable)
+            (hc_dir / "projection.py").symlink_to(PROJECTION)
+            helper = ensure_helper(app_bundle=fake_app)
+
+            with server(0) as httpd:
+                loop = threading.Thread(target=httpd.serve_forever, daemon=True)
+                loop.start()
+                try:
+                    (spaced_support / "runtime.json").write_text(json.dumps({"port": httpd.server_port, "pid": os.getpid()}))
+                    # Run helper with empty PATH, mismatched HOME, and NO OPEN_BOT_AVATAR_HOME env!
+                    res = subprocess.run(
+                        [helper, "--agent", "claude"],
+                        input=b'{"session_id":"env-empty-1","hook_event_name":"PreToolUse","tool_name":"Read"}',
+                        capture_output=True,
+                        timeout=2.0,
+                        env={"HOME": "/nonexistent/other/user", "PATH": ""},
+                    )
+                    self.assertEqual((res.returncode, res.stdout, res.stderr), (0, b"", b""))
+                    snap = httpd.bridge.snapshot()
+                    self.assertEqual(snap["agents"]["claude"], {"state": "working", "tool": "Read", "sessions": 1})
+                finally:
+                    httpd.shutdown()
+                    loop.join()
+        finally:
+            if old_home_env is None:
+                os.environ.pop("OPEN_BOT_AVATAR_HOME", None)
+            else:
+                os.environ["OPEN_BOT_AVATAR_HOME"] = old_home_env
+
 
 class PortIsolation(unittest.TestCase):
     def test_conflicting_port_falls_back_to_isolated_port(self):
@@ -573,6 +832,42 @@ class PortIsolation(unittest.TestCase):
                 self.assertIsNone(resolve_port())
             finally:
                 os.environ.pop("OPEN_BOT_AVATAR_HOME", None)
+
+    def test_bridge_lock_prevents_second_instance_clobbering_runtime(self):
+        bridge_script = str(ROOT / "app" / "bridge" / "bridge.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, OPEN_BOT_AVATAR_HOME=tmp)
+            p1 = subprocess.Popen(
+                [sys.executable, "-B", bridge_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            try:
+                port_line = p1.stdout.readline().decode().strip()
+                self.assertTrue(port_line.isdigit(), f"unexpected port line: {port_line!r}")
+                port1 = int(port_line)
+                rt_path = Path(tmp) / "runtime.json"
+                rt1 = json.loads(rt_path.read_text())
+                self.assertEqual(rt1["port"], port1)
+                self.assertEqual(rt1["pid"], p1.pid)
+
+                # Second bridge for the same support dir must fail with exit 17 and leave runtime.json intact.
+                p2 = subprocess.run(
+                    [sys.executable, "-B", bridge_script],
+                    capture_output=True,
+                    timeout=3.0,
+                    env=env,
+                )
+                self.assertEqual(p2.returncode, 17)
+                self.assertEqual(json.loads(rt_path.read_text()), rt1)
+            finally:
+                p1.terminate()
+                p1.wait(timeout=3.0)
+                if p1.stdout:
+                    p1.stdout.close()
+                if p1.stderr:
+                    p1.stderr.close()
 
 
 class AdminApi(unittest.TestCase):
@@ -731,6 +1026,43 @@ class AdminApi(unittest.TestCase):
         # Even after Session 2 ends, stale Session 1 fallback stays cleared.
         t[0] = 130.0
         self.assertEqual(b.host_target("codex"), {"agent": "codex", "active": False, "bundle_id": None})
+
+    def test_idle_host_bundle_expires_after_ttl(self):
+        t = [0.0]
+        b = Bridge(clock=lambda: t[0], dwell=1.5, done=5, stale=60, host_ttl=300)
+        b.put(dict(agent="claude", event="PreToolUse", session_hash="a" * 12, tool_name="Read"),
+              host_bundle_id="com.apple.Terminal")
+        t[0] = 100.0  # session expired, still inside 300s host_ttl
+        self.assertEqual(b.host_target("claude"), {"agent": "claude", "active": False, "bundle_id": "com.apple.Terminal"})
+        t[0] = 305.0  # past host_ttl -> idle host must expire
+        self.assertEqual(b.host_target("claude"), {"agent": "claude", "active": False, "bundle_id": None})
+
+    def test_admin_connect_blocks_ephemeral_bundle_with_409(self):
+        eph_srv = server(0, app_bundle="/Volumes/OpenBotAvatar/OpenBotAvatar.app")
+        t = threading.Thread(target=eph_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", eph_srv.server_port, timeout=5)
+            conn.request("GET", "/admin/status")
+            res = conn.getresponse()
+            st = json.loads(res.read())
+            conn.close()
+            self.assertEqual(res.status, 200)
+            self.assertFalse(st["_meta"]["bundle_stable"])
+            self.assertTrue(st["_meta"]["bundle_warning"])
+
+            conn = http.client.HTTPConnection("127.0.0.1", eph_srv.server_port, timeout=5)
+            conn.request("POST", "/admin/connect", json.dumps({"agent": "claude"}), {"Content-Type": "application/json"})
+            res = conn.getresponse()
+            body = json.loads(res.read())
+            conn.close()
+            self.assertEqual(res.status, 409)
+            self.assertEqual(body.get("code"), "ephemeral_bundle")
+            self.assertFalse((self.home / ".claude/settings.json").exists())
+        finally:
+            eph_srv.shutdown()
+            eph_srv.server_close()
+            t.join()
 
 
 class HostResolution(unittest.TestCase):

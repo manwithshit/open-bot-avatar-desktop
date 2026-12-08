@@ -299,6 +299,10 @@ def resolve_host_bundle_id(start_pid=None, environ=None):
 _UNSET = object()
 
 
+STDIN_TIMEOUT_SEC = 0.20
+SOCKET_TIMEOUT_SEC = 0.05
+
+
 def send(msg, port=None, host_bundle_id=_UNSET):
     port = resolve_port() if port is None else port
     if port is None:
@@ -312,7 +316,7 @@ def send(msg, port=None, host_bundle_id=_UNSET):
     head = (f"POST /hook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
             f"Content-Length: {len(body)}\r\n{extra}Connection: close\r\n\r\n")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.015)
+        sock.settimeout(SOCKET_TIMEOUT_SEC)
         sock.connect(("127.0.0.1", port))
         sock.sendall(head.encode("ascii")+body)
 
@@ -321,7 +325,7 @@ def run(agent, payload=None, event_override=None):
     if payload is None:
         limit = 4 * 1024 * 1024
         fd = sys.stdin.fileno()
-        deadline = STARTED + 0.024
+        deadline = STARTED + STDIN_TIMEOUT_SEC
         chunks = bytearray()
         while len(chunks) <= limit:
             if not select.select([fd], [], [], max(0, deadline-time.monotonic()))[0]:
