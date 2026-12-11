@@ -33,13 +33,14 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     private var hitRects: [NSRect] = []
     private var contentBounds: NSRect?
     private var preDrawerContentBounds: NSRect?
-    private var lastHudOffset: (Int, Int, Int, Int) = (0, 0, 0, 0)
+    private var lastScreenOverhang: (Int, Int, Int) = (0, 0, 0)
     private var jsDragging = false
     private var windowDragging = false
     private var dragIdleSince: TimeInterval?
     private var dragStartOrigin = NSPoint.zero
     private var dragStartMouse = NSPoint.zero
     private var preDrawerOrigin: NSPoint?
+    private var liveScaleAnchor: (midX: CGFloat, minY: CGFloat, screen: NSScreen?)?
     private var pointerTimer: Timer?
     private var lastPointer = NSPoint(x: -9999, y: -9999)
 
@@ -315,7 +316,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         } else {
             applyWindowSize(animate: false)
         }
-        lastHudOffset = (-9999, -9999, -9999, -9999)
+        lastScreenOverhang = (-1, -1, -1)
         webView.load(URLRequest(url: url))
         window?.orderFrontRegardless()
     }
@@ -550,21 +551,49 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
     private func stageSize(for scale: CGFloat) -> NSSize {
         let s = clampedScale(scale)
-        return NSSize(width: round(max(460, 760 * s)), height: round(max(216, 320 * s)))
+        return NSSize(width: round(max(500, 760 * s)), height: round(max(224, 320 * s)))
     }
 
     private func windowSize(for scale: CGFloat, drawerOpen: Bool) -> NSSize {
         let stage = stageSize(for: scale)
         if drawerOpen {
-            return NSSize(width: max(760, stage.width), height: stage.height + panelHeight + 12)
+            var width = max(760, stage.width)
+            var height = stage.height + panelHeight + 12
+            if window != nil,
+               let visible = targetVisibleFrame(for: window.frame.origin, size: window.frame.size) {
+                width = min(width, max(stage.width, floor(visible.width)))
+                height = min(height, max(stage.height, floor(visible.height)))
+            }
+            return NSSize(width: width, height: height)
         }
         return stage
     }
 
-    private func applyWindowSize(animate: Bool) {
+    private func applyWindowSize(animate: Bool, liveScale: Bool = false) {
         let targetSize = windowSize(for: currentScale, drawerOpen: isDrawerOpen)
         let frame = window.frame
+        if liveScale && !isDrawerOpen {
+            if liveScaleAnchor == nil {
+                liveScaleAnchor = (
+                    midX: frame.midX,
+                    minY: frame.minY,
+                    screen: screenFor(point: petCenter(for: frame.origin, size: frame.size))
+                )
+            }
+            if abs(frame.width - targetSize.width) < 0.5 && abs(frame.height - targetSize.height) < 0.5 {
+                syncHudOffset()
+                return
+            }
+            // Derive every live-scale frame from the fixed gesture-start anchor to avoid cumulative rounding drift.
+            let anchor = liveScaleAnchor!
+            let liveOrigin = NSPoint(x: round(anchor.midX - targetSize.width / 2), y: anchor.minY)
+            window.setFrame(NSRect(origin: liveOrigin, size: targetSize), display: true, animate: false)
+            syncHudOffset()
+            return
+        }
+        liveScaleAnchor = nil
         if abs(frame.width - targetSize.width) < 0.5 && abs(frame.height - targetSize.height) < 0.5 {
+            syncHudOffset()
             return
         }
         var candidate = NSPoint(x: round(frame.midX - targetSize.width / 2), y: frame.minY)
@@ -808,8 +837,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         }
         let ins = petInsets(for: size)
         let margin: CGFloat = 4
-        let minX = visible.minX - ins.left + margin
-        let maxX = max(minX, visible.maxX - (size.width - ins.right) - margin)
+        // Keep enough horizontal slice on-screen so the hover HUD + resize handle never clip on left/right edges.
+        let maxOverhangX = max(0, size.width - 372)
+        let allowLeft = min(ins.left, maxOverhangX)
+        let allowRight = min(ins.right, maxOverhangX)
+        let minX = visible.minX - allowLeft + margin
+        let maxX = max(minX, visible.maxX - (size.width - allowRight) - margin)
         let minY = visible.minY - ins.bottom + margin
         let maxY = max(minY, visible.maxY - (size.height - ins.top) - margin)
         return NSPoint(
@@ -820,30 +853,21 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
     private func syncHudOffset() {
         guard window != nil, page != nil else { return }
-        let next: (Int, Int, Int, Int)
+        let next: (Int, Int, Int)
         if isDrawerOpen {
-            next = (0, 0, 0, 0)
+            next = (0, 0, 0)
         } else if let visible = targetVisibleFrame(for: window.frame.origin, size: window.frame.size) {
             let frame = window.frame
-            let hudHalfW: CGFloat = 170
-            var dx = 0
-            if frame.midX - hudHalfW < visible.minX {
-                dx = Int(ceil(visible.minX - (frame.midX - hudHalfW)))
-            } else if frame.midX + hudHalfW > visible.maxX {
-                dx = -Int(ceil((frame.midX + hudHalfW) - visible.maxX))
-            }
-            let overBottom = max(0, visible.minY - frame.minY)
-            let overRight = max(0, frame.maxX - visible.maxX)
-            let dy = overBottom > 0 ? min(Int(ceil(overBottom + 2)), max(0, Int(frame.height) - 38)) : 0
-            let handleRx = Int(ceil(overRight))
-            let handleBy = Int(ceil(overBottom))
-            next = (dx, dy, handleRx, handleBy)
+            let overLeft = Int(ceil(max(0, visible.minX - frame.minX)))
+            let overRight = Int(ceil(max(0, frame.maxX - visible.maxX)))
+            let overBottom = Int(ceil(max(0, visible.minY - frame.minY)))
+            next = (overLeft, overRight, overBottom)
         } else {
-            next = (0, 0, 0, 0)
+            next = (0, 0, 0)
         }
-        if next != lastHudOffset {
-            lastHudOffset = next
-            page.evaluateJavaScript("window.__setHudOffset?.(\(next.0),\(next.1),\(next.2),\(next.3))", completionHandler: nil)
+        if next != lastScreenOverhang {
+            lastScreenOverhang = next
+            page.evaluateJavaScript("window.__setScreenOverhang?.(\(next.0),\(next.1),\(next.2))", completionHandler: nil)
         }
     }
 
@@ -871,6 +895,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         dragIdleSince = nil
         preDrawerOrigin = nil
         preDrawerContentBounds = nil
+        liveScaleAnchor = nil
         let dropScreen = screenFor(point: NSEvent.mouseLocation)
         let clamped = clampedWindowOrigin(window.frame.origin, for: window.frame.size, preferredScreen: dropScreen)
         window.setFrameOrigin(clamped)
@@ -1002,6 +1027,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         if message.name == "windowAction", let dict = message.body as? [String: Any], let type = dict["type"] as? String {
             switch type {
             case "beginWindowDrag":
+                liveScaleAnchor = nil
                 let initDx = (dict["dx"] as? NSNumber)?.doubleValue ?? 0
                 let initDy = (dict["dy"] as? NSNumber)?.doubleValue ?? 0
                 let nowMouse = NSEvent.mouseLocation
@@ -1028,9 +1054,28 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
             case "setScale":
                 let nextScale = (dict["scale"] as? NSNumber)?.doubleValue ?? Double(defaultScale)
                 let animate = (dict["animate"] as? Bool) ?? false
+                let live = (dict["live"] as? Bool) ?? false
                 currentScale = clampedScale(CGFloat(nextScale))
-                applyWindowSize(animate: animate)
+                applyWindowSize(animate: animate, liveScale: live)
+                if !live && !isDrawerOpen {
+                    saveWindowOrigin(window.frame.origin)
+                }
+            case "endScale":
+                let anchor = liveScaleAnchor
+                liveScaleAnchor = nil
+                guard !isDrawerOpen else { return }
+                let clamped = clampedWindowOrigin(
+                    window.frame.origin,
+                    for: window.frame.size,
+                    preferredScreen: anchor?.screen
+                )
+                if abs(clamped.x - window.frame.origin.x) >= 1 || abs(clamped.y - window.frame.origin.y) >= 1 {
+                    window.setFrameOrigin(clamped)
+                }
+                saveWindowOrigin(clamped)
+                syncHudOffset()
             case "drawer":
+                liveScaleAnchor = nil
                 panelHeight = CGFloat((dict["panelHeight"] as? NSNumber)?.doubleValue ?? 212)
                 isDrawerOpen = (dict["open"] as? Bool) ?? false
                 applyWindowSize(animate: true)
@@ -1058,6 +1103,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
     private static let allowedAgents: Set<String> = ["workbuddy", "claude", "codex", "antigravity"]
     private static let allowedHostBundles: Set<String> = [
+        "com.tencent.workbuddy.mac",
         "com.workbuddy.workbuddy",
         "com.anthropic.claudefordesktop",
         "com.openai.codex",
@@ -1081,11 +1127,27 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         "org.tabby",
         "co.zeit.hyper",
     ]
+    private static let reopenSafeBundles: Set<String> = [
+        "com.tencent.workbuddy.mac",
+        "com.workbuddy.workbuddy",
+        "com.anthropic.claudefordesktop",
+        "com.openai.codex",
+        "com.t3tools.t3code",
+        "com.google.antigravity-ide",
+        "com.todesktop.230313mzl4w4u92",
+        "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
+        "dev.zed.Zed",
+        "com.jetbrains.intellij",
+        "com.jetbrains.pycharm",
+        "com.jetbrains.WebStorm",
+        "com.jetbrains.goland",
+    ]
     private static let dedicatedBundles: [String: [String]] = [
-        "workbuddy": ["com.workbuddy.workbuddy"],
+        "workbuddy": ["com.tencent.workbuddy.mac", "com.workbuddy.workbuddy"],
         "claude": ["com.anthropic.claudefordesktop", "com.t3tools.t3code"],
         "codex": ["com.openai.codex", "com.t3tools.t3code"],
-        "antigravity": ["com.t3tools.t3code", "com.google.antigravity-ide"],
+        "antigravity": ["com.google.antigravity-ide", "com.t3tools.t3code"],
     ]
 
     private enum HostLookupResult {
@@ -1161,27 +1223,83 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         }
     }
 
+    private enum OnScreenWindowState {
+        case visible
+        case none
+        case unknown
+    }
+
+    private func onScreenWindowState(pid: pid_t) -> OnScreenWindowState {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return .unknown
+        }
+        let hasWindow = list.contains { info in
+            guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double else {
+                return false
+            }
+            return w > 40 && h > 40
+        }
+        return hasWindow ? .visible : .none
+    }
+
     private func bringRunningAppToFront(_ app: NSRunningApplication, agent: String, seq: UInt64) {
-        // Activate first to avoid sending a reopen event that could spawn a blank terminal window.
-        if activateAppInstance(app) {
+        let wasHidden = app.isHidden
+        let initialState = onScreenWindowState(pid: app.processIdentifier)
+        let activated = activateAppInstance(app)
+        if !wasHidden && initialState == .visible && activated {
             return
         }
-        if let appURL = app.bundleURL {
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            cfg.createsNewApplicationInstance = false
-            NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { [weak self] opened, err in
-                DispatchQueue.main.async {
-                    guard let self = self, self.activateSeq == seq else { return }
-                    let target = opened ?? app
-                    let ok = self.activateAppInstance(target)
-                    if err != nil && !ok {
-                        self.flashPetNotice(agent: agent, message: "无法唤起客户端")
+        if initialState == .unknown {
+            if !activated {
+                flashPetNotice(agent: agent, message: "无法唤起客户端")
+            }
+            return
+        }
+        // Wait briefly for macOS to finish unhide / Space transition before deciding whether a Dock reopen is needed.
+        let bundleId = app.bundleIdentifier ?? ""
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            guard let self = self, self.activateSeq == seq else { return }
+            if app.isTerminated {
+                self.flashPetNotice(agent: agent, message: "客户端已退出")
+                return
+            }
+            let afterState = self.onScreenWindowState(pid: app.processIdentifier)
+            let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+            if afterState == .visible && isFront {
+                return
+            }
+            if afterState == .visible {
+                _ = self.activateAppInstance(app)
+                return
+            }
+            if afterState == .unknown {
+                if !activated && !isFront {
+                    self.flashPetNotice(agent: agent, message: "无法唤起客户端")
+                }
+                return
+            }
+            // Still no on-screen window: only send a Dock-style reopen to GUI apps where reopen unminimizes
+            // rather than spawning an unwanted blank terminal window.
+            if Self.reopenSafeBundles.contains(bundleId), let appURL = app.bundleURL {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                cfg.createsNewApplicationInstance = false
+                NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { [weak self] opened, err in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.activateSeq == seq else { return }
+                        let target = opened ?? app
+                        let ok = self.activateAppInstance(target)
+                        if err != nil && !ok {
+                            self.flashPetNotice(agent: agent, message: "无法唤起客户端")
+                        }
                     }
                 }
+            } else {
+                self.flashPetNotice(agent: agent, message: "请在程序坞点开窗口")
             }
-        } else {
-            flashPetNotice(agent: agent, message: "无法唤起客户端")
         }
     }
 

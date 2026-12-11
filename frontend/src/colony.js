@@ -197,8 +197,8 @@ function stageDims(scale) {
   const s = clampScale(scale);
   return {
     s,
-    w: Math.round(Math.max(460, BASE_W * s)),
-    h: Math.round(Math.max(216, BASE_H * s)),
+    w: Math.round(Math.max(500, BASE_W * s)),
+    h: Math.round(Math.max(224, BASE_H * s)),
   };
 }
 
@@ -210,14 +210,18 @@ function clampLogicalPos(x, y) {
 }
 
 function logicalToScreen(x, y, scale) {
-  const { s, w: stageW, h: stageH } = stageDims(scale);
+  const dims = stageDims(scale);
+  const s = dims.s;
+  // Always read the actual rendered #colony box so pets stay anchored whether the stage fills the live viewport or sits centered under an open drawer.
+  const stageW = colonyEl?.clientWidth || dims.w;
+  const stageH = colonyEl?.clientHeight || dims.h;
   const spriteW = BASE_SPRITE_W * s;
   const spriteH = 136 * s + 24;
   const offsetX = (stageW - BASE_W * s) / 2;
-  const offsetY = Math.max(0, stageH - spriteH - 26 - MAX_Y * s);
+  const offsetY = Math.max(0, stageH - spriteH - 36 - MAX_Y * s);
   return {
     x: Math.round(Math.max(4, Math.min(stageW - spriteW - 4, offsetX + x * s))),
-    y: Math.round(Math.max(34, Math.min(stageH - spriteH - 26, y * s + offsetY))),
+    y: Math.round(Math.max(34, Math.min(stageH - spriteH - 36, y * s + offsetY))),
   };
 }
 
@@ -261,16 +265,30 @@ function loadInitialPrefs() {
 
 let prefs = loadInitialPrefs();
 let saveTimer = 0;
-function scheduleSavePrefs() {
-  clearTimeout(saveTimer);
+function commitSerializedPrefs(serialized) {
+  try {
+    localStorage.setItem('open_bot_avatar_colony_prefs_v1', serialized);
+  } catch {
+    // Ignore storage failures in ephemeral webviews.
+  }
+  window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'savePrefs', prefs: serialized });
+}
+function cancelPendingSavePrefs() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+  }
+}
+function scheduleSavePrefs({ immediate = false } = {}) {
+  const serialized = JSON.stringify(prefs);
+  cancelPendingSavePrefs();
+  if (immediate) {
+    commitSerializedPrefs(serialized);
+    return;
+  }
   saveTimer = setTimeout(() => {
-    const serialized = JSON.stringify(prefs);
-    try {
-      localStorage.setItem('open_bot_avatar_colony_prefs_v1', serialized);
-    } catch {
-      // Ignore storage failures in ephemeral webviews.
-    }
-    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'savePrefs', prefs: serialized });
+    saveTimer = 0;
+    commitSerializedPrefs(serialized);
   }, 150);
 }
 
@@ -323,17 +341,44 @@ function collectHitRects(force = false) {
   window.webkit?.messageHandlers?.hitRects?.postMessage({ rects, dragging: activeDragging, contentBounds });
 }
 
-window.__setHudOffset = (dx, dy, handleRx = 0, handleBy = 0) => {
+let screenOverhang = { left: 0, right: 0, bottom: 0 };
+
+function applyHudOverhang() {
+  if (drawerOpen || connOpen) {
+    document.body.classList.remove('near-bottom');
+    hudEl.style.setProperty('--hud-dx', '0px');
+    hudEl.style.setProperty('--hud-dy', '0px');
+    resizeHandleEl.style.setProperty('--handle-rx', '0px');
+    resizeHandleEl.style.setProperty('--handle-by', '0px');
+    return;
+  }
+  document.body.classList.toggle('near-bottom', screenOverhang.bottom > 4);
+  const W = window.innerWidth || stageDims(prefs.scale).w;
+  const H = window.innerHeight || stageDims(prefs.scale).h;
   const hw = hudEl.offsetWidth || 324;
-  const maxShift = Math.max(0, Math.floor((window.innerWidth - hw) / 2) - 4);
-  const x = Math.max(-maxShift, Math.min(maxShift, Math.round(Number(dx) || 0)));
-  const y = Math.max(0, Math.min(Math.max(0, window.innerHeight - 36), Math.round(Number(dy) || 0)));
-  const rx = Math.max(0, Math.min(Math.max(0, window.innerWidth - 36), Math.round(Number(handleRx) || 0)));
-  const by = Math.max(0, Math.min(Math.max(0, window.innerHeight - 36), Math.round(Number(handleBy) || 0)));
-  hudEl.style.setProperty('--hud-dx', `${x}px`);
-  hudEl.style.setProperty('--hud-dy', `${y}px`);
+  const handleW = 24;
+  const rx = Math.max(0, Math.min(Math.max(0, W - handleW - 16), Math.round(screenOverhang.right)));
+  const by = Math.max(0, Math.min(Math.max(0, H - 48), Math.round(screenOverhang.bottom)));
+  const visLeft = Math.max(6, Math.round(screenOverhang.left) + 6);
+  const visRight = Math.min(W - rx - handleW - 14, Math.round(W - screenOverhang.right) - handleW - 14);
+  const defaultLeft = (W - hw) / 2;
+  let targetLeft = defaultLeft;
+  if (targetLeft < visLeft) targetLeft = visLeft;
+  if (targetLeft + hw > visRight) targetLeft = Math.max(6, visRight - hw);
+  const dx = Math.round(targetLeft - defaultLeft);
+  hudEl.style.setProperty('--hud-dx', `${dx}px`);
+  hudEl.style.setProperty('--hud-dy', `${by}px`);
   resizeHandleEl.style.setProperty('--handle-rx', `${rx}px`);
   resizeHandleEl.style.setProperty('--handle-by', `${by}px`);
+}
+
+window.__setScreenOverhang = (left = 0, right = 0, bottom = 0) => {
+  screenOverhang = {
+    left: Math.max(0, Number(left) || 0),
+    right: Math.max(0, Number(right) || 0),
+    bottom: Math.max(0, Number(bottom) || 0),
+  };
+  applyHudOverhang();
   collectHitRects(true);
 };
 
@@ -374,24 +419,11 @@ function applySpritePosition(pet) {
   pet.card.style.zIndex = String(10 + Math.round(p.y / 10));
 }
 
-let scaleNotifyAt = 0;
-let scaleNotifyTimer = 0;
-function postWindowScale(scale, animate = false) {
-  const sendNow = () => {
-    scaleNotifyAt = performance.now();
-    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'setScale', scale, animate });
-  };
-  const elapsed = performance.now() - scaleNotifyAt;
-  clearTimeout(scaleNotifyTimer);
-  if (elapsed >= 24) {
-    sendNow();
-  } else {
-    scaleNotifyTimer = setTimeout(sendNow, 24 - elapsed);
-  }
-}
+let liveScaling = false;
 
-function applyScale(nextScale, { notifySwift = true, save = true, animate = false } = {}) {
+function applyScale(nextScale, { notifySwift = true, save = true, animate = false, live = false } = {}) {
   const s = clampScale(nextScale);
+  const changed = Math.abs(s - prefs.scale) >= 0.004;
   prefs.scale = s;
   const dims = stageDims(s);
   const root = document.documentElement.style;
@@ -406,13 +438,16 @@ function applyScale(nextScale, { notifySwift = true, save = true, animate = fals
   for (const pet of pets.values()) {
     applySpritePosition(pet);
   }
-  if (notifySwift) {
-    postWindowScale(dims.s, animate);
+  if (notifySwift && (changed || !live)) {
+    window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'setScale', scale: dims.s, animate, live });
   }
   if (save) {
     scheduleSavePrefs();
   }
-  collectHitRects(true);
+  if (!live) {
+    applyHudOverhang();
+    collectHitRects(true);
+  }
 }
 
 function computeLookAt(viewerKey, targetKey) {
@@ -574,11 +609,30 @@ function updateSocialAndRender() {
 }
 
 const dragCancelFns = [];
+let activeGesture = null;
+let finishScaleGesture = () => {};
 
-window.__cancelAllDrags = () => {
+function cancelActiveGesture(except = null) {
+  if (!activeGesture || activeGesture === except) return;
+  if (activeGesture === 'slider' || activeGesture === 'resize') {
+    finishScaleGesture({ sendEndScale: true, save: true });
+    return;
+  }
   for (const cancel of dragCancelFns) {
     try { cancel(); } catch {}
   }
+  activeGesture = null;
+  activeDragging = false;
+}
+
+window.__cancelAllDrags = () => {
+  if (liveScaling) {
+    finishScaleGesture({ sendEndScale: true, save: true });
+  }
+  for (const cancel of dragCancelFns) {
+    try { cancel(); } catch {}
+  }
+  activeGesture = null;
   activeDragging = false;
   collectHitRects(true);
   if (!drawerOpen && !connOpen) scheduleHideHud();
@@ -647,7 +701,8 @@ function mountColony() {
     card.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0) return;
       ev.preventDefault();
-      card.setPointerCapture(ev.pointerId);
+      cancelActiveGesture('pet');
+      try { card.setPointerCapture(ev.pointerId); } catch {}
       const mode = (drawerOpen || ev.altKey) ? 'pet' : 'window';
       const cur = prefs.agents[item.key];
       dragCtx = {
@@ -661,6 +716,7 @@ function mountColony() {
         origY: cur.y,
         moved: false,
       };
+      activeGesture = mode;
       activeDragging = true;
       showHud();
       collectHitRects(true);
@@ -698,6 +754,7 @@ function mountColony() {
       if (!dragCtx || (ev?.pointerId != null && ev.pointerId !== dragCtx.pointerId)) return;
       const { mode, moved } = dragCtx;
       dragCtx = null;
+      if (activeGesture === mode) activeGesture = null;
       activeDragging = false;
       card.classList.remove('dragging');
       if (moved) {
@@ -720,6 +777,7 @@ function mountColony() {
       if (!dragCtx) return;
       const { mode, moved } = dragCtx;
       dragCtx = null;
+      if (activeGesture === mode) activeGesture = null;
       card.classList.remove('dragging');
       if (moved) {
         lastDragEndAt = performance.now();
@@ -747,7 +805,18 @@ function mountColony() {
   }
 }
 
+function measurePanelHeight(panelEl, minHeight = 0) {
+  const prevMaxH = panelEl.style.maxHeight;
+  panelEl.style.maxHeight = 'none';
+  const h = Math.ceil(panelEl.getBoundingClientRect().height || panelEl.offsetHeight || 0);
+  panelEl.style.maxHeight = prevMaxH;
+  return Math.max(minHeight, h);
+}
+
 function setDrawerOpen(open) {
+  if (liveScaling) {
+    finishScaleGesture({ sendEndScale: true, save: true });
+  }
   drawerOpen = open;
   drawerEl.hidden = !open;
   if (open) setConnOpen(false, { silent: true });
@@ -755,6 +824,7 @@ function setDrawerOpen(open) {
   el('toggle-drawer').setAttribute('aria-expanded', String(open));
   for (const [key, pet] of pets) {
     pet.card.classList.toggle('is-selected', open && key === activeAgentKey);
+    applySpritePosition(pet);
   }
   if (open) {
     showHud();
@@ -762,7 +832,9 @@ function setDrawerOpen(open) {
   } else {
     scheduleHideHud();
   }
-  window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open, panelHeight: drawerEl.offsetHeight });
+  applyHudOverhang();
+  const panelHeight = open ? measurePanelHeight(drawerEl, 212) : 0;
+  window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open, panelHeight });
   collectHitRects(true);
   setTimeout(() => collectHitRects(true), 260);
 }
@@ -820,7 +892,7 @@ function formatRowHint(agentKey, info, home) {
 
 function syncConnPanelHeight() {
   if (!connOpen) return;
-  const h = Math.max(212, connEl.offsetHeight || 212);
+  const h = measurePanelHeight(connEl, 212);
   if (Math.abs(h - lastConnPanelHeight) >= 2) {
     lastConnPanelHeight = h;
     window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: true, panelHeight: h });
@@ -829,10 +901,17 @@ function syncConnPanelHeight() {
 }
 
 function setConnOpen(open, { silent = false } = {}) {
+  if (!silent && liveScaling) {
+    finishScaleGesture({ sendEndScale: true, save: true });
+  }
   connOpen = open;
   connEl.hidden = !open;
   document.body.classList.toggle('conn-open', open);
   el('toggle-conn').setAttribute('aria-expanded', String(open));
+  for (const pet of pets.values()) {
+    applySpritePosition(pet);
+  }
+  applyHudOverhang();
   if (open) {
     if (!silent && drawerOpen) setDrawerOpen(false);
     showHud();
@@ -849,7 +928,7 @@ function setConnOpen(open, { silent = false } = {}) {
     if (!silent) scheduleHideHud();
   }
   if (!silent) {
-    const h = open ? Math.max(212, connEl.offsetHeight || 212) : drawerEl.offsetHeight;
+    const h = open ? measurePanelHeight(connEl, 212) : (drawerOpen ? measurePanelHeight(drawerEl, 212) : 0);
     if (open) lastConnPanelHeight = h;
     window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'drawer', open: open || drawerOpen, panelHeight: h });
     collectHitRects(true);
@@ -1232,61 +1311,110 @@ function bindControls() {
     applyScale(DEFAULT_SCALE, { notifySwift: true, save: true, animate: true });
   };
 
-  // Scale slider in HUD
-  scaleSliderEl.addEventListener('pointerdown', () => {
-    activeDragging = true;
-    showHud();
-    collectHitRects(true);
-  });
-  scaleSliderEl.addEventListener('input', () => {
-    applyScale(Number(scaleSliderEl.value) / 100, { notifySwift: true, save: false, animate: false });
-  });
-  const endSlider = () => {
-    if (!activeDragging) return;
+  // Unified live-scale gesture state & finalizer (slider, resize handle, blur, panel toggle, native cancel).
+  let sliderDrag = null;
+  let resizeDrag = null;
+  const SLIDER_THUMB_HALF = 5.5;
+
+  finishScaleGesture = ({ sendEndScale = true, save = true } = {}) => {
+    if (!sliderDrag && !resizeDrag && !liveScaling) return;
+    sliderDrag = null;
+    resizeDrag = null;
+    liveScaling = false;
     activeDragging = false;
-    scheduleSavePrefs();
+    if (activeGesture === 'slider' || activeGesture === 'resize') {
+      activeGesture = null;
+    }
+    for (const pet of pets.values()) applySpritePosition(pet);
+    applyHudOverhang();
     collectHitRects(true);
+    if (save) {
+      scheduleSavePrefs({ immediate: true });
+    }
+    if (sendEndScale) {
+      window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'endScale' });
+    }
+    if (!drawerOpen && !connOpen) scheduleHideHud();
+  };
+
+  // Scale slider in HUD — track immutable ev.screenX so window resizing never causes slider feedback jitter.
+  scaleSliderEl.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    cancelActiveGesture('slider');
+    cancelPendingSavePrefs();
+    try { scaleSliderEl.setPointerCapture(ev.pointerId); } catch {}
+    const rect = scaleSliderEl.getBoundingClientRect();
+    const usableW = Math.max(16, rect.width - SLIDER_THUMB_HALF * 2);
+    const curFrac = (prefs.scale - MIN_SCALE) / (MAX_SCALE - MIN_SCALE);
+    const thumbCenterX = rect.left + SLIDER_THUMB_HALF + curFrac * usableW;
+    let initialScale = prefs.scale;
+    if (Math.abs(ev.clientX - thumbCenterX) > SLIDER_THUMB_HALF + 3) {
+      const frac = Math.max(0, Math.min(1, (ev.clientX - (rect.left + SLIDER_THUMB_HALF)) / usableW));
+      initialScale = clampScale(MIN_SCALE + frac * (MAX_SCALE - MIN_SCALE));
+    }
+    sliderDrag = { pointerId: ev.pointerId, startScreenX: ev.screenX, startScale: initialScale, usableW };
+    activeGesture = 'slider';
+    activeDragging = true;
+    liveScaling = true;
+    showHud();
+    if (Math.abs(initialScale - prefs.scale) >= 0.004) {
+      applyScale(initialScale, { notifySwift: true, save: false, animate: false, live: true });
+    }
+    collectHitRects(true);
+  });
+  scaleSliderEl.addEventListener('pointermove', (ev) => {
+    if (!sliderDrag || ev.pointerId !== sliderDrag.pointerId) return;
+    const dx = ev.screenX - sliderDrag.startScreenX;
+    const next = sliderDrag.startScale + (dx / sliderDrag.usableW) * (MAX_SCALE - MIN_SCALE);
+    applyScale(next, { notifySwift: true, save: false, animate: false, live: true });
+  });
+  const endSlider = (ev) => {
+    if (!sliderDrag || (ev?.pointerId != null && ev.pointerId !== sliderDrag.pointerId)) return;
+    finishScaleGesture({ sendEndScale: true, save: true });
   };
   scaleSliderEl.addEventListener('pointerup', endSlider);
   scaleSliderEl.addEventListener('pointercancel', endSlider);
   scaleSliderEl.addEventListener('lostpointercapture', endSlider);
-  scaleSliderEl.addEventListener('change', () => {
-    activeDragging = false;
-    scheduleSavePrefs();
-    collectHitRects(true);
+  // Keyboard accessibility fallback
+  scaleSliderEl.addEventListener('input', () => {
+    if (sliderDrag) return;
+    applyScale(Number(scaleSliderEl.value) / 100, { notifySwift: true, save: true, animate: false, live: false });
   });
 
   // Corner resize handle drag
-  let resizeDrag = null;
   resizeHandleEl.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
-    resizeHandleEl.setPointerCapture(ev.pointerId);
+    cancelActiveGesture('resize');
+    cancelPendingSavePrefs();
+    try { resizeHandleEl.setPointerCapture(ev.pointerId); } catch {}
     resizeDrag = { pointerId: ev.pointerId, startX: ev.screenX, startScale: prefs.scale };
+    activeGesture = 'resize';
     activeDragging = true;
+    liveScaling = true;
     showHud();
     collectHitRects(true);
   });
   resizeHandleEl.addEventListener('pointermove', (ev) => {
     if (!resizeDrag || ev.pointerId !== resizeDrag.pointerId) return;
     const dx = ev.screenX - resizeDrag.startX;
-    applyScale(resizeDrag.startScale + dx / 360, { notifySwift: true, save: false, animate: false });
+    applyScale(resizeDrag.startScale + dx / 360, { notifySwift: true, save: false, animate: false, live: true });
   });
   const endResizeDrag = (ev) => {
     if (!resizeDrag || (ev?.pointerId != null && ev.pointerId !== resizeDrag.pointerId)) return;
-    resizeDrag = null;
-    activeDragging = false;
-    scheduleSavePrefs();
-    collectHitRects(true);
-    if (!drawerOpen && !connOpen) scheduleHideHud();
+    finishScaleGesture({ sendEndScale: true, save: true });
   };
   resizeHandleEl.addEventListener('pointerup', endResizeDrag);
   resizeHandleEl.addEventListener('pointercancel', endResizeDrag);
   resizeHandleEl.addEventListener('lostpointercapture', endResizeDrag);
-  dragCancelFns.push(() => {
-    if (!resizeDrag) return;
-    resizeDrag = null;
-    scheduleSavePrefs();
+
+  window.addEventListener('blur', () => {
+    if (liveScaling) {
+      finishScaleGesture({ sendEndScale: true, save: true });
+    } else if (activeDragging) {
+      window.__cancelAllDrags();
+    }
   });
 }
 
@@ -1303,7 +1431,13 @@ updateSocialAndRender();
 collectHitRects(true);
 
 if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver(() => collectHitRects(true)).observe(document.body);
+  new ResizeObserver(() => {
+    for (const pet of pets.values()) applySpritePosition(pet);
+    applyHudOverhang();
+    if (!liveScaling) {
+      collectHitRects(true);
+    }
+  }).observe(document.body);
 }
 setInterval(updateSocialAndRender, 250);
 

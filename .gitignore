@@ -1,7 +1,5 @@
 node_modules/
-build/out/
-build/dmg-root/
-build/runtime-stage/
+/build/
 vendor/downloads/
 *.tsbuildinfo
 .DS_Store

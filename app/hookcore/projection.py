@@ -26,6 +26,7 @@ SELF_BUNDLE_ID = "dev.openbotavatar.desktop"
 BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ALLOWED_HOST_BUNDLES = frozenset({
     # Dedicated AI clients & IDEs
+    "com.tencent.workbuddy.mac",
     "com.workbuddy.workbuddy",
     "com.anthropic.claudefordesktop",
     "com.openai.codex",

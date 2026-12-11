@@ -1,4 +1,5 @@
 {
+  "release": "v1.0.1-private.1",
   "mounted_copy_ejected": true,
   "ad_hoc_verified": true,
   "dmg_sha256": "f6f83dc5144dff4d9a6f9e278b6d425c6f9ad70339cb37704293c1ea5e978aa2",
@@ -43,6 +44,6 @@
     ],
     "material_buttons_clicked": 3,
     "preset_swatches_clicked": true,
-    "native_capture": "../screenshots/02_costume_drawer.png"
+    "native_capture": "superseded_in_1.0.4 (1.0.1 pre-fluffy screenshot removed before public release)"
   }
 }

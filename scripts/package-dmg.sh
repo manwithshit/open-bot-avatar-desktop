@@ -100,7 +100,8 @@ codesign --verify --deep --strict "$APP"
 
 echo "== 5/6 DMG =="
 swift "$ROOT/scripts/installer-background.swift" "$ART/background.tiff"
-DMG="$OUT/$APP_NAME-$VERSION-arm64-private.dmg"
+DMG="$OUT/$APP_NAME-$VERSION-arm64.dmg"
+rm -f "$DMG"
 uvx --python 3.12 --from dmgbuild==1.6.7 dmgbuild -s "$ROOT/scripts/dmg-settings.py" \
   -D "app=$APP" -D "assets=$ART" "桌宠小聚落 · 安装" "$DMG"
 hdiutil verify "$DMG" >/dev/null

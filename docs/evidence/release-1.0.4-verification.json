@@ -1,0 +1,88 @@
+{
+  "release": "v1.0.4",
+  "date": "2026-12-11",
+  "host": "Apple M5",
+  "dmg_filename": "OpenBotAvatar-1.0.4-arm64.dmg",
+  "dmg_sha256": "e18b1977db686cc80b312b93ad06615bc1d2ed030085f5c235e3d323baa8c6a5",
+  "mounted_copy_with_spaces_ejected": true,
+  "ad_hoc_codesign_strict_verified": true,
+  "runtime": "Python 3.12.12 (python-build-standalone 20251031)",
+  "bundled_licenses": [
+    "LICENSE",
+    "UPSTREAM-MIT-LICENSE",
+    "UPSTREAM-CORE-MIT-LICENSE",
+    "CPYTHON-PSF-LICENSE.txt",
+    "THIRD-PARTY-NOTICES.txt"
+  ],
+  "third_party_notices_verified": {
+    "includes_mpdecimal": true,
+    "includes_libuuid_verbatim": true,
+    "includes_expat_2_6_3_verbatim": true,
+    "includes_hacl_star_verbatim": true,
+    "includes_lucent_dtoa_verbatim": true,
+    "includes_cpython_doc_license_incorporated_notices": true,
+    "zlib_system_dynamic_link_accurate": true
+  },
+  "python_regression_suite": {
+    "passed": 69,
+    "total": 69,
+    "scope": "Hook projection and redaction, bridge HTTP/SSE, multi-target atomic config writes and rollback/backup preservation, disabled hook flag detection, DMG/App Translocation path blocking, WorkBuddy/CodeBuddy CLI and CLAUDE_CONFIG_DIR/CODEX_HOME path handling, host allowlist and terminal reopen exclusions, bundled third-party notice verbatim checks."
+  },
+  "packaged_self_check": {
+    "isolated_home": true,
+    "transparent": true,
+    "spaces": true,
+    "floating": true,
+    "visible": true,
+    "unobscured": true,
+    "another_app_active": true,
+    "bridge_up": true,
+    "hit_rects": 4,
+    "agents": [
+      "workbuddy",
+      "claude",
+      "codex",
+      "antigravity"
+    ],
+    "frames": {
+      "samples": 175,
+      "median_ms": 17,
+      "p95_ms": 18
+    },
+    "graphics": {
+      "backend": "Apple GPU",
+      "calls": 296,
+      "pets": {
+        "workbuddy": 18,
+        "claude": 21,
+        "codex": 13,
+        "antigravity": 22
+      }
+    }
+  },
+  "offscreen_wkwebview_checks": {
+    "slider_thumb_press_no_jump_at_45pct": true,
+    "slider_track_far_right_125pct": true,
+    "live_scale_roundtrip_72_125_72_anchor_drift_pt": 0,
+    "closed_stage_mid_resize_pet_y_in_bounds": true,
+    "drawer_45pct_colony_centered_left_130px": true,
+    "drawer_first_open_from_closed_547x230": {
+      "reported_panel_height": 267,
+      "cells": 24,
+      "client_height": 252,
+      "scroll_height": 252
+    },
+    "conn_first_open_from_closed_547x230": {
+      "reported_panel_height": 215,
+      "client_height": 213,
+      "scroll_height": 213
+    },
+    "right_overhang_360pt_hud_immediate_vs_settled_diff_pt": 0,
+    "blur_during_live_scale_emits_save_and_end_scale": true
+  },
+  "not_exercised_in_this_pass": [
+    "Real multi-display, cross-Space, fullscreen Space, hidden app, and Dock-minimized manual desktop combinations",
+    "Daily live chat inside native desktop GUI clients",
+    "Intel Mac (unsupported by design) and clean macOS installation"
+  ]
+}

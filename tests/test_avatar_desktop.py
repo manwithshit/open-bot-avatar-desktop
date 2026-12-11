@@ -1120,6 +1120,48 @@ class HostResolution(unittest.TestCase):
         swift_bundles = set(re.findall(r'"([^"]+)"', m.group(1)))
         self.assertEqual(swift_bundles, set(ALLOWED_HOST_BUNDLES))
 
+    def test_reopen_safe_bundles_subset_without_terminals(self):
+        swift_src = (ROOT / "app" / "Companion.swift").read_text(encoding="utf-8")
+        m = re.search(r"private static let reopenSafeBundles: Set<String> = \[(.*?)\]", swift_src, re.S)
+        self.assertIsNotNone(m, "reopenSafeBundles not found in Companion.swift")
+        reopen_bundles = set(re.findall(r'"([^"]+)"', m.group(1)))
+        self.assertTrue(reopen_bundles.issubset(set(ALLOWED_HOST_BUNDLES)))
+        for terminal_bid in (
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "com.mitchellh.ghostty",
+            "dev.warp.Warp-Stable",
+            "net.kovidgoyal.kitty",
+            "org.alacritty",
+            "com.github.wez.wezterm",
+        ):
+            self.assertNotIn(terminal_bid, reopen_bundles)
+
+    def test_third_party_notices_cover_bundled_runtime_libs(self):
+        notices = (ROOT / "licenses" / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+        for token in (
+            "OpenSSL 3.5.4",
+            "SQLite 3.50.4",
+            "Expat 2.6.3",
+            "Copyright (c) 2001-2022 Expat maintainers",
+            "libffi",
+            "bzip2",
+            "liblzma",
+            "mpdecimal",
+            "Copyright (c) 2008-2020 Stefan Krah. All rights reserved.",
+            "libuuid",
+            "Copyright (C) 1996, 1997 Theodore Ts'o.",
+            "WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES\nOF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE, ALL OF\nWHICH ARE HEREBY DISCLAIMED.",
+            "Copyright (c) 2016-2022 INRIA, CMU and Microsoft Corporation",
+            "Copyright (c) 2022-2023 HACL* Contributors",
+            "The author of this software is David M. Gay.",
+            "Copyright (c) 1991, 2000, 2001 by Lucent Technologies.",
+            "dynamically linked to macOS system /usr/lib/libz.1.dylib",
+        ):
+            self.assertIn(token, notices)
+        self.assertNotIn("zlib 1.2.12 (statically linked", notices)
+        self.assertNotIn("INCLUDING, BUT LIMITED TO", notices)
+
 
 if __name__ == "__main__":
     unittest.main()
