@@ -7,10 +7,25 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 
 APP_NAME="OpenBotAvatar"
-VERSION="1.0.4"
+VERSION="1.0.5"
 BUNDLE_ID="dev.openbotavatar.desktop"
 OUT="$ROOT/build/out"
+STAGE="$ROOT/build/runtime-stage"
+LABEL="$VERSION"
+if [[ "$#" == 2 && "$1" == "--candidate" && "$2" =~ ^rc-[A-Za-z0-9._-]+$ ]]; then
+  OUT="$ROOT/build/candidates/$2"
+  mkdir -p "$ROOT/build/candidates"
+  mkdir "$OUT"  # Refuse to overwrite a previous candidate.
+  STAGE="$OUT/runtime-stage"
+  LABEL="$VERSION-rc.1"
+  trap 'rm -rf "$OUT/OpenBotAvatar.app" "$STAGE"' EXIT
+elif [[ "$#" != 0 ]]; then
+  echo "Usage: bash scripts/package-dmg.sh [--candidate rc-<unique-id>]" >&2
+  exit 2
+fi
 APP="$OUT/$APP_NAME.app"
+mkdir -p "$ROOT/build"
+touch "$ROOT/build/.metadata_never_index"
 
 PBS_TARBALL="$ROOT/vendor/downloads/cpython-3.12.12+20251031-aarch64-apple-darwin-install_only_stripped.tar.gz"
 PBS_SHA256="2539a9105e47237aa8caabeed20587778f4acf9c6c4b3fe77f9bc2fd320720d2"
@@ -20,7 +35,6 @@ node scripts/build-frontend.mjs
 
 echo "== 2/6 verify + stage bundled runtime =="
 echo "$PBS_SHA256  $PBS_TARBALL" | shasum -a 256 -c -
-STAGE="$ROOT/build/runtime-stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 tar xzf "$PBS_TARBALL" -C "$STAGE"
@@ -52,7 +66,7 @@ cp "$ROOT/app/bridge/"*.py "$APP/Contents/Resources/bridge/"
 cp "$ROOT/app/web/"* "$APP/Contents/Resources/web/"
 cp "$ROOT/licenses/"* "$APP/Contents/Resources/licenses/"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/LICENSE"
-cp "$ROOT/upstream/packages/core/LICENSE" "$APP/Contents/Resources/licenses/UPSTREAM-CORE-MIT-LICENSE" 2>/dev/null || true
+cp "$ROOT/upstream/packages/core/LICENSE" "$APP/Contents/Resources/licenses/UPSTREAM-CORE-MIT-LICENSE"
 
 ART="$STAGE/installer"
 ICONSET="$ART/AppIcon.iconset"
@@ -100,7 +114,7 @@ codesign --verify --deep --strict "$APP"
 
 echo "== 5/6 DMG =="
 swift "$ROOT/scripts/installer-background.swift" "$ART/background.tiff"
-DMG="$OUT/$APP_NAME-$VERSION-arm64.dmg"
+DMG="$OUT/$APP_NAME-$LABEL-arm64.dmg"
 rm -f "$DMG"
 uvx --python 3.12 --from dmgbuild==1.6.7 dmgbuild -s "$ROOT/scripts/dmg-settings.py" \
   -D "app=$APP" -D "assets=$ART" "桌宠小聚落 · 安装" "$DMG"

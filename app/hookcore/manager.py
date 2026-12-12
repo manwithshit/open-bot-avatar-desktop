@@ -17,8 +17,7 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
-import tempfile
+import stat
 import time
 try:
     import tomllib
@@ -26,9 +25,11 @@ except ImportError:  # pragma: no cover - Python <3.11 fallback
     tomllib = None
 
 from .projection import AGENTS, support_dir
+from .provision import atomic_write, remove_helper
 
 HOOK_NAME = "open-bot-avatar"
 CONFIG_FILE = "config.json"
+TARGET_FILE = "managed-targets.json"
 
 # Events subscribed per agent (subset of the host's supported events).
 AGENT_EVENTS = {
@@ -46,13 +47,33 @@ AGENT_TIMEOUT = {"workbuddy": 5, "claude": 5, "codex": 3, "antigravity": 10}
 
 
 def load_config(home=None):
-    base = Path(home) if home else Path.home()
+    path = support_dir() / CONFIG_FILE
+    raw = _read_config_bytes(path)
+    if raw is not None and not raw.strip():
+        raise ValueError(f"请检查空配置文件：{path}")
+    cfg = _parse_json(path, raw)
+    for key in ("helperPath", "workbuddyConfigDir", "claudeConfigDir", "codexConfigDir", "antigravityConfigDir"):
+        if key in cfg:
+            _check_path(cfg[key], key)
+            cfg[key] = str(Path(cfg[key]).expanduser())
+    if "t3AntigravityConfigDirs" in cfg:
+        dirs = cfg["t3AntigravityConfigDirs"]
+        if not isinstance(dirs, list):
+            raise ValueError(f"请检查 {path} 中的 t3AntigravityConfigDirs，应为路径列表")
+        for entry in dirs:
+            _check_path(entry, "t3AntigravityConfigDirs")
+    return cfg
+
+
+def _check_path(value, key):
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"请检查 {key} 的路径设置")
     try:
-        raw = (support_dir() / CONFIG_FILE).read_bytes()
-        cfg = json.loads(raw)
-        return cfg if isinstance(cfg, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        absolute = Path(value).expanduser().is_absolute()
+    except RuntimeError:
+        absolute = False
+    if not absolute:
+        raise ValueError(f"请为 {key} 指定绝对路径")
 
 
 def helper_path(home=None):
@@ -63,7 +84,7 @@ def helper_path(home=None):
     return str(support_dir() / "helper" / "avatar-hook")
 
 
-def is_ours(handler, agent):
+def is_ours(handler, agent, helper=None):
     """A handler belongs to us iff it runs the stable helper for this agent."""
     if not isinstance(handler, dict) or handler.get("type") != "command":
         return False
@@ -74,7 +95,7 @@ def is_ours(handler, agent):
         args = shlex.split(cmd)
     except ValueError:
         return False
-    if args[:3] != [helper_path(), "--agent", agent]:
+    if args[:3] != [helper or helper_path(), "--agent", agent]:
         return False
     return len(args) == 3 or (agent == "antigravity" and len(args) == 5
                               and args[3] == "--event" and args[4] in AGENT_EVENTS[agent])
@@ -107,6 +128,8 @@ def build_snippet(agent, helper):
 
 def _nonempty_env(name):
     val = os.environ.get(name, "").strip()
+    if val:
+        _check_path(val, name)
     return val or None
 
 
@@ -163,67 +186,85 @@ def discover_t3_hook_paths(home=None):
     if not root.is_dir():
         return []
     found = []
-    try:
-        for provider in sorted(root.iterdir()):
-            cfg_dir = provider / "config"
-            if cfg_dir.is_dir():
-                found.append(cfg_dir / "hooks.json")
-    except OSError:
-        pass
+    for provider in sorted(root.iterdir()):
+        cfg_dir = provider / "config"
+        if cfg_dir.is_dir():
+            found.append(cfg_dir / "hooks.json")
     return found
 
 
-def _atomic_write_json(path, data, default_mode=0o644):
+def _serialized_config(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _atomic_write_json(path, data, default_mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = (path.stat().st_mode & 0o777) if path.exists() else default_mode
-    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp.write(payload)
-        os.fchmod(tmp.fileno(), mode)
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    atomic_write(path, _serialized_config(data), default_mode)
 
 
 def _find_backups(path):
     if not path.parent.exists():
         return []
-    return sorted(path.parent.glob(f"{path.name}.bak-avatar-*"))
+    return sorted(p for p in path.parent.glob(f"{path.name}.bak-avatar-*")
+                  if p.is_file() and not p.is_symlink())
 
 
-def _ensure_backup(path):
-    if not path.exists() or path.is_symlink():
+def _ensure_backup(item):
+    path = item["path"]
+    if not item["existed"]:
         return None
     existing = _find_backups(path)
     if existing:
         return existing[0]
     stamp = time.strftime("%y%m%d")
     backup = path.parent / f"{path.name}.bak-avatar-{stamp}"
-    shutil.copy2(path, backup)
+    atomic_write(backup, item["orig_bytes"], item["orig_mode"], create_only=True)
     return backup
 
 
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("存在重复字段，覆盖会造成配置丢失")
+    return obj
+
+
+def _parse_json(path, raw):
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_keys)
+        if not isinstance(data, dict):
+            raise ValueError("顶层必须为 JSON 对象")
+        return data
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"请检查配置文件 {path}（{exc}）") from exc
+
+
+def _read_config_bytes(path):
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"配置路径不是普通文件：{path}")
+    return path.read_bytes()
+
+
 def _load_json_or_empty(path):
-    if not path.exists():
-        return {}
-    raw = path.read_bytes().strip()
-    if not raw:
-        return {}
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} root must be a JSON object")
-    return data
+    return _parse_json(path, _read_config_bytes(path))
 
 
 def _iter_handlers(container):
     """Yield (list, index, handler) for grouped or flat handler lists."""
     if not isinstance(container, list):
         return
-    for item in container:
+    for item_index, item in enumerate(container):
         if isinstance(item, dict) and isinstance(item.get("hooks"), list):
             for idx, h in enumerate(item["hooks"]):
                 yield item["hooks"], idx, h
         elif isinstance(item, dict):
-            yield container, container.index(item), item
+            yield container, item_index, item
 
 
 def _merge_grouped_rules(existing_groups, snippet_rules, agent):
@@ -241,17 +282,16 @@ def _merge_grouped_rules(existing_groups, snippet_rules, agent):
                 if h != handler:
                     lst[i] = copy.deepcopy(handler)
                     changed = True
-                # Remove any duplicate entries of ours in this scope.
+                for extra_lst, extra_i, _ in reversed(ours[1:]):
+                    extra_lst.pop(extra_i)
+                    changed = True
                 for grp in same_event_scope:
-                    keep = [h for h in grp["hooks"] if not (is_ours(h, agent) and h != handler)]
-                    if len(keep) != len(grp["hooks"]):
-                        grp["hooks"] = keep
-                        changed = True
+                    if not grp["hooks"] and any(lst is grp["hooks"] for lst, _, _ in ours):
+                        existing_groups.remove(grp)
                 continue
-            if same_event_scope:
-                same_event_scope[0]["hooks"].append(copy.deepcopy(handler))
-            else:
-                existing_groups.append(copy.deepcopy(rule))
+            # A user group may carry additional filters or be deliberately empty.
+            # Keep our command in a separate group so disconnect preserves theirs.
+            existing_groups.append(copy.deepcopy(rule))
             changed = True
     return changed
 
@@ -274,7 +314,7 @@ def _merge_snippet(cfg, snippet, fmt, agent):
 
     spec = snippet[HOOK_NAME]
     existing = cfg.get(HOOK_NAME)
-    if existing is None:
+    if HOOK_NAME not in cfg:
         cfg[HOOK_NAME] = copy.deepcopy(spec)
         return True
     if not isinstance(existing, dict):
@@ -304,56 +344,33 @@ def _merge_snippet(cfg, snippet, fmt, agent):
 
 
 def _remove_ours(cfg, fmt, agent):
-    """Remove only our handlers; prune empty containers we created."""
-    changed = False
-    if fmt == "hooks":
-        hooks = cfg.get("hooks")
-        if not isinstance(hooks, dict):
-            return False
-        for event in list(hooks.keys()):
-            groups = hooks[event]
-            if not isinstance(groups, list):
-                continue
-            for group in list(groups):
-                if isinstance(group, dict) and isinstance(group.get("hooks"), list):
-                    kept = [h for h in group["hooks"] if not is_ours(h, agent)]
-                    if len(kept) != len(group["hooks"]):
-                        changed = True
-                        if kept:
-                            group["hooks"] = kept
-                        else:
-                            groups.remove(group)
-            if not groups:
-                del hooks[event]
-        if not hooks:
-            del cfg["hooks"]
-        return changed
-
-    existing = cfg.get(HOOK_NAME)
-    if not isinstance(existing, dict):
+    """Remove only our handlers, retaining unrelated rules and user flags."""
+    key = "hooks" if fmt == "hooks" else HOOK_NAME
+    spec = cfg.get(key)
+    if not isinstance(spec, dict):
         return False
-    for event in list(existing.keys()):
-        if event == "enabled":
+    changed = False
+    for event, rules in list(spec.items()):
+        if not isinstance(rules, list) or not rules:
             continue
-        items = existing[event]
-        if not isinstance(items, list):
-            continue
-        for item in list(items):
-            if isinstance(item, dict) and isinstance(item.get("hooks"), list):
-                kept = [h for h in item["hooks"] if not is_ours(h, agent)]
-                if len(kept) != len(item["hooks"]):
-                    changed = True
-                    if kept:
-                        item["hooks"] = kept
-                    else:
-                        items.remove(item)
-            elif is_ours(item, agent):
-                items.remove(item)
+        for index in reversed(range(len(rules))):
+            rule = rules[index]
+            if isinstance(rule, dict) and isinstance(rule.get("hooks"), list):
+                kept = [h for h in rule["hooks"] if not is_ours(h, agent)]
+                if len(kept) == len(rule["hooks"]):
+                    continue
+                if kept:
+                    rule["hooks"] = kept
+                else:
+                    rules.pop(index)
                 changed = True
-        if not items:
-            del existing[event]
-    if not [k for k in existing if k != "enabled"]:
-        del cfg[HOOK_NAME]
+            elif is_ours(rule, agent):
+                rules.pop(index)
+                changed = True
+        if not rules:
+            del spec[event]
+    if changed and not spec:
+        del cfg[key]
     return changed
 
 
@@ -458,21 +475,27 @@ def _verify_unchanged_snapshot(item):
     if path.is_symlink():
         raise ValueError(f"配置文件变为符号链接，已中止写入：{path}")
     if item["existed"]:
-        if not path.exists() or path.read_bytes() != item["orig_bytes"]:
+        if (_read_config_bytes(path) != item["orig_bytes"]
+                or (path.stat().st_mode & 0o777) != item["orig_mode"]):
             raise RuntimeError(f"配置文件在提交前已被外部修改，已中止操作：{path}")
     else:
         if path.exists():
             raise RuntimeError(f"配置文件在提交前已被外部创建，已中止操作：{path}")
 
 
-def _restore_item(item):
+def _verify_applied(item):
     path = item["path"]
-    if item["existed"] and item["orig_bytes"] is not None:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-            tmp.write(item["orig_bytes"])
-            os.fchmod(tmp.fileno(), item["orig_mode"])
-            tmp_path = Path(tmp.name)
-        os.replace(tmp_path, path)
+    expected = None if item.get("remove_file") else _serialized_config(item["cfg"])
+    if path.is_symlink() or _read_config_bytes(path) != expected or (
+            expected is not None and path.stat().st_mode & 0o777 != item["orig_mode"]):
+        raise OSError(f"配置文件已被外部修改，保留当前文件：{path}")
+
+
+def _restore_item(item):
+    _verify_applied(item)
+    path = item["path"]
+    if item["existed"]:
+        atomic_write(path, item["orig_bytes"], item["orig_mode"], create_only=item.get("remove_file", False))
     else:
         path.unlink(missing_ok=True)
 
@@ -481,9 +504,9 @@ def _prepare_install_target(path, agent, fmt, snippet):
     if path.is_symlink():
         raise ValueError(f"保留现有符号链接，未修改 {path}")
     existed = path.exists()
-    orig_bytes = path.read_bytes() if existed else None
-    orig_mode = (path.stat().st_mode & 0o777) if existed else 0o644
-    cfg = _load_json_or_empty(path)
+    orig_bytes = _read_config_bytes(path) if existed else None
+    orig_mode = (path.stat().st_mode & 0o777) if existed else 0o600
+    cfg = _parse_json(path, orig_bytes)
     changed = _merge_snippet(cfg, snippet, fmt, agent)
     return {
         "path": path,
@@ -505,10 +528,11 @@ def _commit_prepared_targets(prepared):
             path = item["path"]
             _verify_unchanged_snapshot(item)
             had_backup = bool(_find_backups(path))
-            backup = _ensure_backup(path)
+            backup = _ensure_backup(item) if item["changed"] else None
             if backup and not had_backup:
                 created_backups[path] = backup
             if item["changed"] or not item["existed"]:
+                _verify_unchanged_snapshot(item)
                 _atomic_write_json(path, item["cfg"], default_mode=item["orig_mode"])
                 written.append(item)
             results.append({
@@ -526,7 +550,7 @@ def _commit_prepared_targets(prepared):
             try:
                 _restore_item(item)
                 rollback_ok.add(path)
-            except OSError as rb_err:
+            except (OSError, ValueError) as rb_err:
                 bak = created_backups.get(path) or (_find_backups(path)[0] if _find_backups(path) else None)
                 rollback_failed.append((str(path), str(bak) if bak else None, str(rb_err)))
         # Only delete backups created in this batch for files that were never written or rolled back cleanly.
@@ -553,16 +577,16 @@ def _prepare_uninstall_target(path, agent, fmt, remove_if_empty):
             "path": path,
             "existed": False,
             "orig_bytes": None,
-            "orig_mode": 0o644,
+            "orig_mode": 0o600,
             "cfg": {},
             "changed": False,
             "remove_file": False,
         }
-    orig_bytes = path.read_bytes()
+    orig_bytes = _read_config_bytes(path)
     orig_mode = path.stat().st_mode & 0o777
-    cfg = _load_json_or_empty(path)
+    cfg = _parse_json(path, orig_bytes)
     changed = _remove_ours(cfg, fmt, agent)
-    remove_file = bool(changed and remove_if_empty and cfg == {})
+    remove_file = bool(changed and remove_if_empty and not cfg and not _find_backups(path))
     return {
         "path": path,
         "existed": True,
@@ -574,32 +598,34 @@ def _prepare_uninstall_target(path, agent, fmt, remove_if_empty):
     }
 
 
-def _commit_prepared_uninstalls(prepared):
-    """Apply pre-validated uninstalls atomically; roll back prior changes on failure."""
+def _commit_prepared_uninstalls(prepared, *, full=False):
+    """Commit a single agent or all agents as one rollback group."""
     written = []
-    results = []
     try:
         for item in prepared:
             path = item["path"]
+            _verify_unchanged_snapshot(item)
             if item["changed"]:
-                _verify_unchanged_snapshot(item)
                 if item["remove_file"]:
                     path.unlink()
                 else:
                     _atomic_write_json(path, item["cfg"], default_mode=item["orig_mode"])
                 written.append(item)
-            results.append({
-                "path": str(path),
-                "changed": item["changed"],
-                "removed_file": item["remove_file"],
-            })
-        return results
+        if full:
+            # Never remove the stable entry point while a newly edited target
+            # might still refer to it.
+            for item in prepared:
+                if item["changed"]:
+                    _verify_applied(item)
+                else:
+                    _verify_unchanged_snapshot(item)
+            remove_helper()
     except Exception as exc:
         rollback_failed = []
         for item in reversed(written):
             try:
                 _restore_item(item)
-            except OSError as rb_err:
+            except (OSError, ValueError) as rb_err:
                 rollback_failed.append(f"{item['path']}（{rb_err}）")
         if rollback_failed:
             raise RuntimeError(f"断开失败且未能自动回滚：{'; '.join(rollback_failed)}；原始错误：{exc}") from exc
@@ -613,123 +639,195 @@ def install(agent, home=None):
     helper = helper_path(home)
     snippet = build_snippet(agent, helper)
 
-    # Phase 1: pre-validate primary + all extra/T3 writable targets in memory before writing anything.
+    # Multiple providers can share a configuration directory. Prepare
+    # each physical file once; capture symlink metadata before committing.
     prepared = [_prepare_install_target(spec["path"], agent, spec["format"], snippet)]
-    extra_plan = []
-    for extra_path in spec.get("extra_paths", []):
-        if extra_path.is_symlink():
-            extra_plan.append(("symlink", extra_path))
+    indexes = {spec["path"].resolve(): 0}
+    plans = {}
+    for key, paths in (("extra", spec.get("extra_paths", [])),
+                       ("t3", discover_t3_hook_paths(home) if spec.get("t3") else None)):
+        if paths is None or (key == "extra" and not paths):
             continue
-        if not extra_path.parent.exists():
-            continue
-        prepared.append(_prepare_install_target(extra_path, agent, spec["format"], snippet))
-        extra_plan.append(("write", len(prepared) - 1))
+        plans[key] = []
+        for path in paths:
+            if path.is_symlink():
+                plans[key].append((path, None, os.readlink(path)))
+            elif path.parent.is_dir():
+                target = path.resolve()
+                if target not in indexes:
+                    indexes[target] = len(prepared)
+                    prepared.append(_prepare_install_target(path, agent, spec["format"], snippet))
+                plans[key].append((path, indexes[target], None))
 
-    t3_plan = []
-    if spec.get("t3"):
-        for t3_path in discover_t3_hook_paths(home):
-            if t3_path.is_symlink():
-                t3_plan.append(("symlink", t3_path))
-                continue
-            if not t3_path.parent.exists():
-                continue
-            prepared.append(_prepare_install_target(t3_path, agent, spec["format"], snippet))
-            t3_plan.append(("write", len(prepared) - 1))
-
-    # Phase 2: commit atomically with rollback if any write fails.
+    _remember_targets(agent, indexes, helper)
     committed = _commit_prepared_targets(prepared)
-    result = committed[0]
-    if extra_plan:
-        result["extra"] = []
-        for kind, ref in extra_plan:
-            if kind == "symlink":
-                result["extra"].append({"path": str(ref), "action": f"kept symlink -> {os.readlink(ref)}"})
+    result = dict(committed[0])
+    for key, plan in plans.items():
+        result[key] = []
+        for path, index, link in plan:
+            if index is None:
+                entry = {"path": str(path), "action": f"kept symlink -> {link}"}
             else:
-                entry = committed[ref]
+                entry = dict(committed[index], path=str(path))
                 entry["action"] = "merged" if entry["changed"] else "already current"
-                result["extra"].append(entry)
-    if spec.get("t3"):
-        result["t3"] = []
-        for kind, ref in t3_plan:
-            if kind == "symlink":
-                result["t3"].append({"path": str(ref), "action": f"kept symlink -> {os.readlink(ref)}"})
+            result[key].append(entry)
+    return result
+
+
+def _has_ours(cfg, fmt, agent, helper=None):
+    spec = cfg.get("hooks" if fmt == "hooks" else HOOK_NAME)
+    return isinstance(spec, dict) and any(
+        is_ours(handler, agent, helper)
+        for rules in spec.values() for _, _, handler in _iter_handlers(rules)
+    )
+
+
+def _recorded_targets():
+    path = support_dir() / TARGET_FILE
+    if path.is_symlink():
+        raise ValueError(f"请检查接入记录的符号链接：{path}")
+    raw = _read_config_bytes(path)
+    if raw is None:
+        return path, raw, set()
+    rows = _parse_json(path, raw).get("targets")
+    if not isinstance(rows, list) or not all(
+        isinstance(row, list) and len(row) == 3 and all(isinstance(s, str) and "\x00" not in s for s in row)
+        and row[0] in AGENTS and Path(row[1]).is_absolute() and Path(row[2]).is_absolute()
+        and Path(row[1]).name == ("settings.json" if row[0] in ("claude", "workbuddy") else "hooks.json")
+        for row in rows
+    ):
+        raise ValueError(f"接入记录异常，请检查 {path}")
+    return path, raw, {tuple(row) for row in rows}
+
+
+def _remember_targets(agent, targets, helper):
+    # Record intent before modifying a client. A failed write can leave a
+    # harmless extra record; a missing record could strand a live command.
+    path, raw, prior = _recorded_targets()
+    updated = prior | {(agent, str(target), helper) for target in targets}
+    if updated != prior:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write(path, _serialized_config({"targets": sorted(updated)}), 0o600,
+                     create_only=raw is None)
+
+
+def _plan_target_cleanup(prepared, disconnect=None):
+    # History never authorizes a write. Old paths are read-only, even if a
+    # different client now uses that same directory. Check the post-plan JSON
+    # for shared files before removing the stable helper.
+    path, raw, records = _recorded_targets()
+    if raw is None:
+        return
+    remaining = set(records)
+    for agent, filename, helper in sorted(records):
+        target = Path(filename)
+        item = prepared.get(target)
+        fmt = "antigravity" if agent == "antigravity" else "hooks"
+        if disconnect is not None:
+            if (agent == disconnect and item and item["changed"]
+                    and not _has_ours(item["cfg"], fmt, agent, helper)):
+                remaining.discard((agent, filename, helper))
+            continue
+
+        hint = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}.get(agent, "原配置目录")
+        recover = f"请恢复 {hint} 和原 Hook 入口后断开：{target}"
+        if helper != helper_path():
+            recover += f"（原 helperPath：{helper}）"
+        try:
+            target.parent.stat()
+            if target.is_symlink():
+                raise ValueError("历史路径已变为符号链接")
+            if item is None:
+                old = _read_config_bytes(target)
+                item = {"path": target, "existed": old is not None, "orig_bytes": old,
+                        "orig_mode": target.stat().st_mode & 0o777 if old is not None else 0o600,
+                        "cfg": _parse_json(target, old), "changed": False}
+                prepared[target] = item
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无法确认旧接入，已保留 Hook 入口。{recover}") from exc
+        if _has_ours(item["cfg"], fmt, agent, helper):
+            raise ValueError(f"旧配置仍有桌宠 Hook，已保留入口。{recover}")
+        remaining.discard((agent, filename, helper))
+
+    # Removing the record belongs to the same rollback group as the configs.
+    if remaining != records:
+        prepared[path] = {"path": path, "existed": True, "orig_bytes": raw,
+                          "orig_mode": path.stat().st_mode & 0o777, "changed": True,
+                          "cfg": {"targets": sorted(remaining)}, "remove_file": not remaining}
+
+
+def _plan_uninstall(agent, home, prepared, skip_invalid=False):
+    if agent not in AGENTS:
+        raise ValueError(f"unknown agent {agent}")
+    spec = default_targets(home)[agent]
+    skipped = []
+    linked = []
+
+    def plan_one(path, remove_if_empty):
+        result = {"path": str(path), "changed": False, "removed_file": False}
+        try:
+            if path.is_symlink():
+                if _has_ours(_load_json_or_empty(path), spec["format"], agent):
+                    linked.append(path)
+                result["action"] = "kept existing symlink"
+                return result
+            target = path.resolve()
+            if target not in prepared:
+                item = _prepare_uninstall_target(path, agent, spec["format"], remove_if_empty)
+                item["remove_if_empty"] = remove_if_empty
+                prepared[target] = item
+                changed = item["changed"]
             else:
-                entry = committed[ref]
-                entry["action"] = "merged" if entry["changed"] else "already current"
-                result["t3"].append(entry)
+                item = prepared[target]
+                changed = _remove_ours(item["cfg"], spec["format"], agent)
+                item["changed"] |= changed
+                item["remove_if_empty"] &= remove_if_empty
+                item["remove_file"] = (item["changed"] and item["remove_if_empty"] and not item["cfg"]
+                                       and not _find_backups(path))
+            result.update(changed=changed, removed_file=item["remove_file"])
+        except ValueError as exc:
+            if not skip_invalid:
+                raise
+            skipped.append({"path": str(path), "error": str(exc)})
+            result.update(action="skipped invalid json", error=str(exc), skipped_error=str(exc))
+        return result
+
+    result = plan_one(spec["path"], spec["remove_if_empty"])
+    for key, paths in (("extra", spec.get("extra_paths", [])),
+                       ("t3", discover_t3_hook_paths(home) if spec.get("t3") else None)):
+        if paths is None or (key == "extra" and not paths):
+            continue
+        result[key] = []
+        for path in paths:
+            if path.exists() or path.is_symlink():
+                entry = plan_one(path, True)
+                entry.setdefault("action", "cleaned" if entry["changed"] else "unchanged")
+                result[key].append(entry)
+
+    # A link to an already planned primary is safe. A link to an external
+    # config is user-managed: neither rewrite it nor leave broken commands.
+    for path in linked:
+        item = prepared.get(path.resolve())
+        if not item or _has_ours(item["cfg"], spec["format"], agent):
+            raise ValueError(f"符号链接指向的配置仍有桌宠 Hook，请手动断开后重试：{path}")
+    if skipped:
+        result["skipped"] = skipped
     return result
 
 
 def uninstall(agent, home=None, skip_invalid=False):
-    if agent not in AGENTS:
-        raise ValueError(f"unknown agent {agent}")
-    spec = default_targets(home)[agent]
+    prepared = {}
+    result = _plan_uninstall(agent, home, prepared, skip_invalid)
+    _plan_target_cleanup(prepared, disconnect=agent)
+    _commit_prepared_uninstalls(prepared.values())
+    return result
 
-    prepared = []
-    skipped = []
 
-    def plan_one(target_path, remove_if_empty):
-        try:
-            prepared.append(_prepare_uninstall_target(target_path, agent, spec["format"], remove_if_empty))
-            return ("write", len(prepared) - 1)
-        except ValueError as exc:
-            if not skip_invalid:
-                raise
-            skipped.append({"path": str(target_path), "error": str(exc)})
-            return ("skipped", (target_path, str(exc)))
-
-    primary_ref = plan_one(spec["path"], spec["remove_if_empty"])
-
-    extra_plan = []
-    if spec.get("extra_paths"):
-        for extra_path in spec["extra_paths"]:
-            if extra_path.is_symlink():
-                extra_plan.append(("symlink", extra_path))
-                continue
-            if extra_path.exists():
-                remove_empty = not _find_backups(extra_path)
-                extra_plan.append(plan_one(extra_path, remove_empty))
-
-    t3_plan = []
-    if spec.get("t3"):
-        for t3_path in discover_t3_hook_paths(home):
-            if t3_path.is_symlink():
-                # Installation never creates T3 symlinks; their owner manages them.
-                t3_plan.append(("symlink", t3_path))
-                continue
-            if t3_path.exists():
-                t3_plan.append(plan_one(t3_path, True))
-
-    committed = _commit_prepared_uninstalls(prepared)
-    if primary_ref[0] == "write":
-        result = committed[primary_ref[1]]
-    else:
-        result = {"path": str(spec["path"]), "changed": False, "removed_file": False, "skipped_error": primary_ref[1][1]}
-
-    if spec.get("extra_paths"):
-        result["extra"] = []
-        for kind, ref in extra_plan:
-            if kind == "symlink":
-                result["extra"].append({"path": str(ref), "action": "kept existing symlink"})
-            elif kind == "skipped":
-                result["extra"].append({"path": str(ref[0]), "action": "skipped invalid json", "error": ref[1]})
-            else:
-                entry = committed[ref]
-                entry["action"] = "cleaned" if entry["changed"] else "unchanged"
-                result["extra"].append(entry)
-    if spec.get("t3"):
-        result["t3"] = []
-        for kind, ref in t3_plan:
-            if kind == "symlink":
-                result["t3"].append({"path": str(ref), "action": "kept existing symlink"})
-            elif kind == "skipped":
-                result["t3"].append({"path": str(ref[0]), "action": "skipped invalid json", "error": ref[1]})
-            else:
-                entry = committed[ref]
-                entry["action"] = "cleaned" if entry["changed"] else "unchanged"
-                result["t3"].append(entry)
-    if skipped:
-        result["skipped"] = skipped
+def uninstall_all(home=None):
+    prepared = {}
+    result = {agent: _plan_uninstall(agent, home, prepared) for agent in AGENTS}
+    _plan_target_cleanup(prepared)
+    _commit_prepared_uninstalls(prepared.values(), full=True)
     return result
 
 
@@ -737,12 +835,14 @@ def _inspect_target(path, snippet, fmt, agent):
     is_link = path.is_symlink()
     exists = path.exists() or is_link
     installed = False
+    any_installed = False
     parse_error = None
     disabled = []
     if path.exists():
         try:
             cfg = _load_json_or_empty(path)
             installed = _is_installed(cfg, snippet, fmt, agent)
+            any_installed = installed or _has_ours(cfg, fmt, agent)
             disabled = _detect_disabled_reasons(path, cfg, fmt, agent)
         except (ValueError, OSError) as exc:
             parse_error = str(exc)
@@ -753,6 +853,7 @@ def _inspect_target(path, snippet, fmt, agent):
         "exists": exists,
         "symlink": os.readlink(path) if is_link else None,
         "installed": installed,
+        "any_installed": any_installed,
         "disabled": disabled,
         "error": parse_error,
     }
@@ -781,7 +882,7 @@ def status(agent, home=None):
             managed_targets.append(info)
 
     all_installed = all(t["installed"] for t in managed_targets)
-    any_installed = any(t["installed"] for t in managed_targets)
+    any_installed = any(t["any_installed"] for t in managed_targets)
     disabled_reasons = []
     warnings = []
     first_error = primary["error"]
@@ -826,4 +927,14 @@ def status(agent, home=None):
 
 
 def status_all(home=None):
-    return {agent: status(agent, home) for agent in AGENTS}
+    result = {}
+    for agent in AGENTS:
+        try:
+            result[agent] = status(agent, home)
+        except (OSError, ValueError, RuntimeError) as exc:
+            result[agent] = {
+                "installed": False, "any_installed": False, "detected": False,
+                "partial": False, "disabled_by_config": False, "error": str(exc),
+                "path": "", "paths": [], "warnings": [], "backups": [], "exists": False,
+            }
+    return result

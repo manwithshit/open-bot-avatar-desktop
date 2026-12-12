@@ -248,10 +248,13 @@ function loadInitialPrefs() {
     for (const item of DEFAULT_ROSTER) {
       const saved = raw.agents?.[item.key];
       const basePos = FORMATIONS[prefs.formation][item.key];
-      const defId = saved && DEFS[saved.defId] ? saved.defId : item.defId;
-      const mat = saved && MATERIALS[saved.mat] ? saved.mat : item.mat;
-      const color = saved && /^#[0-9a-f]{6}$/i.test(saved.color || '') ? saved.color.toLowerCase() : item.color;
-      const pos = saved ? clampLogicalPos(saved.x, saved.y) : { ...basePos };
+      const defId = typeof saved?.defId === 'string' && Object.hasOwn(DEFS, saved.defId) ? saved.defId : item.defId;
+      const mat = typeof saved?.mat === 'string' && Object.hasOwn(MATERIALS, saved.mat) ? saved.mat : item.mat;
+      const color = typeof saved?.color === 'string' && /^#[0-9a-f]{6}$/i.test(saved.color) ? saved.color.toLowerCase() : item.color;
+      const pos = clampLogicalPos(
+        Number.isFinite(saved?.x) ? saved.x : basePos.x,
+        Number.isFinite(saved?.y) ? saved.y : basePos.y,
+      );
       prefs.agents[item.key] = { defId, mat, color, x: pos.x, y: pos.y };
     }
   } else {
@@ -522,6 +525,7 @@ function pickSocialIntent(now) {
 }
 
 function formatBubbleText(state, tool) {
+  if (state === 'waiting' && tool === 'Ask') return '等你回答';
   if (state === 'waiting') return tool ? `等你确认 · ${tool}` : '等你确认';
   if (state === 'blocked') return tool ? `遇到问题 · ${tool}` : '遇到问题！';
   if (state === 'done') return '本轮结束 ✓';
@@ -845,16 +849,12 @@ let connStatus = null;
 let connBusy = '';
 let connPollTimer = 0;
 let connActionMsg = null; // { text: string, kind: 'ok' | 'warn' | 'error' } | null
-let connReachable = true;
+let connRead = null;
+let connReadFailed = false;
 let lastConnPanelHeight = 0;
-let uninstallArmed = false;
-
-const CONN_HINTS = {
-  workbuddy: '写入 ~/.workbuddy/settings.json（自动备份）',
-  claude: '写入 ~/.claude/settings.json（自动备份）',
-  codex: '写入 ~/.codex/hooks.json；首次需在 Codex 里用 /hooks 审核启用',
-  antigravity: '写入 ~/.gemini/config/hooks.json 与 T3 provider 配置（自动发现）',
-};
+let connConfirmation = null;
+let connConfirmationTimer = 0;
+const previousReceipts = new Map();
 
 function shortenPath(fullPath, home) {
   if (!fullPath) return '';
@@ -866,7 +866,7 @@ function shortenPath(fullPath, home) {
 
 function formatRowHint(agentKey, info, home) {
   const cfg = info?.configured;
-  if (!cfg) return { text: CONN_HINTS[agentKey] || '', state: '' };
+  if (!cfg) return { text: connReadFailed ? '状态不可用，已暂停操作' : '正在核对配置…', state: '' };
   if (cfg.error) {
     return { text: `配置错误：${cfg.error}`, state: 'err' };
   }
@@ -881,13 +881,13 @@ function formatRowHint(agentKey, info, home) {
   if (agentKey === 'codex') {
     summary += ' · 首次需 /hooks 审核';
   }
-  if (cfg.detected === false && !cfg.installed && !cfg.any_installed) {
+  if ((cfg.needs_directory ?? !cfg.detected) && !cfg.installed) {
     return { text: `未检测到目录 · 连接将写入 ${summary}`, state: '' };
   }
   if (cfg.partial) {
     return { text: `部分路径尚未写入 · ${summary}`, state: 'warn' };
   }
-  return { text: summary || CONN_HINTS[agentKey] || '', state: '' };
+  return { text: summary, state: '' };
 }
 
 function syncConnPanelHeight() {
@@ -912,20 +912,24 @@ function setConnOpen(open, { silent = false } = {}) {
     applySpritePosition(pet);
   }
   applyHudOverhang();
+  // In-flight reads belong only to the panel that started them. A write
+  // survives closing the panel and will refresh it if it has reopened.
+  cancelConnRead();
+  cancelConfirmation();
+  connReadFailed = false;
+  connStatus = null;
+  connActionMsg = null;
+  lastConnPanelHeight = 0;
+  clearInterval(connPollTimer);
+  connPollTimer = 0;
   if (open) {
     if (!silent && drawerOpen) setDrawerOpen(false);
     showHud();
-    uninstallArmed = false;
-    lastConnPanelHeight = 0;
+    renderConnPanel(false);
     refreshConnStatus();
-    clearInterval(connPollTimer);
     connPollTimer = setInterval(refreshConnStatus, 2000);
-  } else {
-    clearInterval(connPollTimer);
-    connPollTimer = 0;
-    connActionMsg = null;
-    lastConnPanelHeight = 0;
-    if (!silent) scheduleHideHud();
+  } else if (!silent) {
+    scheduleHideHud();
   }
   if (!silent) {
     const h = open ? measurePanelHeight(connEl, 212) : (drawerOpen ? measurePanelHeight(drawerEl, 212) : 0);
@@ -936,16 +940,104 @@ function setConnOpen(open, { silent = false } = {}) {
   }
 }
 
-async function refreshConnStatus() {
+function cancelConnRead() {
+  connRead?.abort();
+  connRead = null;
+}
+
+async function requestAdmin(kind, controller, payload) {
+  const timeout = setTimeout(() => controller.abort(), payload ? 12000 : 5000);
   try {
-    const res = await fetch('/admin/status', { cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    connStatus = await res.json();
-    connReachable = true;
-  } catch {
-    connReachable = false;
+    const options = { signal: controller.signal, cache: 'no-store' };
+    if (payload) {
+      options.method = 'POST';
+      options.headers = { 'Content-Type': 'application/json' };
+      options.body = JSON.stringify(payload);
+    }
+    const res = await fetch(`/admin/${kind}`, options);
+    const out = await res.json();
+    if (!res.ok) throw new Error(out?.error || `HTTP ${res.status}`);
+    return out;
+  } finally {
+    clearTimeout(timeout);
   }
+}
+
+function validConnStatus(data) {
+  return typeof data?._meta?.bundle_stable === 'boolean' && typeof data._meta.revision === 'string'
+    && data._meta.revision.length > 0 && DEFAULT_ROSTER.every(({ key }) => {
+    const info = data[key];
+    const cfg = info?.configured;
+    return typeof cfg?.installed === 'boolean' && typeof cfg.any_installed === 'boolean'
+      && typeof cfg.detected === 'boolean' && Number.isSafeInteger(info.events_received) && info.events_received >= 0
+      && ((typeof cfg.path === 'string' && cfg.path.length > 0)
+        || (typeof cfg.error === 'string' && cfg.error && !cfg.repairable && !cfg.any_installed && !cfg.installed))
+      && (cfg.paths == null || (Array.isArray(cfg.paths) && cfg.paths.every((p) => typeof p === 'string')));
+  });
+}
+
+async function refreshConnStatus() {
+  if (!connOpen || connBusy || connRead) return;
+  const controller = new AbortController();
+  connRead = controller;
+  try {
+    const data = await requestAdmin('status', controller);
+    if (connRead !== controller) return;
+    if (!validConnStatus(data)) throw new Error('配置状态不完整');
+    if (connActionMsg?.kind === 'ok' && configSignature(connStatus) !== configSignature(data)) {
+      connActionMsg = null;
+    }
+    connStatus = data;
+    connReadFailed = false;
+    for (const { key } of DEFAULT_ROSTER) {
+      const { configured, events_received } = data[key];
+      if (!configured.installed || configured.disabled_by_config || configured.error) {
+        previousReceipts.set(key, events_received);
+      }
+    }
+    if (connConfirmation && connConfirmation.targets !== configSignature(data)) {
+      cancelConfirmation();
+      connActionMsg = { kind: 'warn', text: '配置已变化，已取消操作。请重新核对。' };
+    }
+  } catch {
+    if (connRead !== controller) return;
+    connStatus = null;
+    connReadFailed = true;
+    cancelConfirmation();
+    if (connActionMsg?.kind === 'ok') connActionMsg = null;
+  } finally {
+    if (connRead === controller) {
+      connRead = null;
+      renderConnPanel();
+    }
+  }
+}
+
+function configSignature(status) {
+  return status && JSON.stringify([status._meta, ...DEFAULT_ROSTER.map(({ key }) => status[key].configured)]);
+}
+
+function cancelConfirmation() {
+  clearTimeout(connConfirmationTimer);
+  connConfirmation = null;
+}
+
+function canChangeConfig() {
+  return connOpen && !connBusy && connStatus?._meta.bundle_stable === true;
+}
+
+function confirmConnAction(kind, agent) {
+  if (!canChangeConfig() || connConfirmation) return;
+  const text = kind === 'uninstall'
+    ? '移除所有工具里的桌宠 Hook 和本机接入入口？其他 Hook 和备份会保留。'
+    : `未检测到配置目录。确认创建并写入 ${shortenPath(connStatus[agent].configured.path, connStatus._meta.home)}？`;
+  connConfirmation = { kind, agent, text, targets: configSignature(connStatus) };
+  connConfirmationTimer = setTimeout(() => {
+    cancelConfirmation();
+    renderConnPanel();
+  }, 15000);
   renderConnPanel();
+  el('conn-cancel').focus({ preventScroll: true });
 }
 
 function ageText(ms) {
@@ -955,43 +1047,58 @@ function ageText(ms) {
   return `最近事件 ${Math.round(ms / 3_600_000)} 小时前`;
 }
 
-async function connAction(kind, agent, extra = null) {
+async function connAction(kind, agent, extra = {}) {
+  if (!canChangeConfig()) return;
+  cancelConnRead();
+  cancelConfirmation();
   connBusy = agent || 'all';
   connActionMsg = null;
   renderConnPanel();
+  const controller = new AbortController();
+  let result;
   try {
-    const payload = agent ? { agent, ...(extra || {}) } : (extra || {});
-    const res = await fetch(`/admin/${kind}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const out = await res.json();
-    if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
-    connActionMsg = {
-      kind: 'ok',
-      text: kind === 'connect' ? '已写入监听 Hook（只观察，不代批权限）。'
-        : kind === 'disconnect' ? (out.skipped?.length ? '已断开正常配置项，格式异常文件未改动。' : '已移除本应用的 Hook，其他 Hook 原样保留。')
-        : '已卸载全部 Hook 与稳定入口。',
-    };
+    const payload = { ...extra, revision: connStatus._meta.revision };
+    if (agent) payload.agent = agent;
+    result = await requestAdmin(kind, controller, payload);
   } catch (err) {
-    connActionMsg = { kind: 'error', text: `操作失败：${err.message}` };
+    connActionMsg = controller.signal.aborted
+      ? { kind: 'warn', text: '操作超时，请核对刷新后的配置，再决定是否重试。' }
+      : { kind: 'error', text: `操作未确认，请核对配置。${err.message}` };
   }
   connBusy = '';
-  uninstallArmed = false;
+  connStatus = null;
   await refreshConnStatus();
+  if (!result || !connStatus || !connOpen) return;
+
+  const cfg = connStatus[agent]?.configured;
+  if (kind === 'connect' && cfg.installed && !cfg.disabled_by_config && !cfg.error) {
+    connActionMsg = { kind: 'ok', text: '已写入 Hook。请在原工具新开会话，收到事件后再确认接入有效。' };
+  } else if (kind === 'disconnect' && result.skipped?.length) {
+    connActionMsg = { kind: 'warn', text: '已断开正常配置项，格式异常的文件未改动。' };
+  } else if (kind === 'disconnect' && !cfg.any_installed && !cfg.error) {
+    connActionMsg = { kind: 'ok', text: '已移除本工具的桌宠 Hook。之前的事件数会保留到桌宠退出。' };
+  } else if (kind === 'uninstall' && DEFAULT_ROSTER.every(({ key }) => {
+    const item = connStatus[key].configured;
+    return !item.any_installed && !item.error;
+  })) {
+    connActionMsg = { kind: 'ok', text: '已卸载全部桌宠 Hook 和本机接入入口。' };
+  } else {
+    connActionMsg = { kind: 'warn', text: '配置尚未完全生效，请检查上方路径和提示。' };
+  }
+  renderConnPanel();
 }
 
-function renderConnPanel() {
+function renderConnPanel(syncHeight = true) {
   if (!connOpen) return;
   const meta = connStatus?._meta || null;
   const home = meta?.home || '';
   const bundleBlocked = meta?.bundle_stable === false;
+  const readOnly = !canChangeConfig() || Boolean(connConfirmation);
 
   const bannerEl = el('conn-bundle-warn');
   if (bannerEl) {
-    if (bundleBlocked && meta?.bundle_warning) {
-      bannerEl.textContent = meta.bundle_warning;
+    if (bundleBlocked) {
+      bannerEl.textContent = meta.bundle_warning || '当前仅可预览，请移入「应用程序」后重新打开。';
       bannerEl.hidden = false;
     } else {
       bannerEl.textContent = '';
@@ -1008,9 +1115,11 @@ function renderConnPanel() {
     const partial = Boolean(cfg.partial);
     const disabledByConfig = Boolean(cfg.disabled_by_config);
     const hasError = Boolean(cfg.error);
+    const repairable = hasError && cfg.repairable === true;
     const received = (info?.events_received ?? 0) > 0;
     const row = document.createElement('div');
     row.className = 'conn-row';
+    row.dataset.agent = item.key;
 
     const head = document.createElement('div');
     head.className = 'conn-row-head';
@@ -1023,7 +1132,9 @@ function renderConnPanel() {
     badges.className = 'conn-badges';
     const cfgBadge = document.createElement('em');
     cfgBadge.className = 'conn-badge';
-    if (hasError) {
+    if (!info) {
+      cfgBadge.textContent = connReadFailed ? '未知' : '核对中';
+    } else if (hasError) {
       cfgBadge.dataset.state = 'err';
       cfgBadge.textContent = '配置异常';
     } else if (disabledByConfig) {
@@ -1041,9 +1152,14 @@ function renderConnPanel() {
     }
     const rxBadge = document.createElement('em');
     rxBadge.className = 'conn-badge';
-    rxBadge.dataset.on = String(received);
-    rxBadge.textContent = received ? `已收到 ${info.events_received} 次` : '未收到事件';
-    badges.append(cfgBadge, rxBadge);
+    const active = configured && !disabledByConfig && !hasError;
+    const fresh = active && info.events_received > (previousReceipts.get(item.key) || 0);
+    rxBadge.dataset.on = String(fresh);
+    rxBadge.textContent = received
+      ? `${fresh ? '已收到' : '历史'} ${info.events_received} 次`
+      : '未收到事件';
+    badges.append(cfgBadge);
+    if (info) badges.append(rxBadge);
     head.append(dot, name, badges);
 
     const hintInfo = formatRowHint(item.key, info, home);
@@ -1057,75 +1173,83 @@ function renderConnPanel() {
     foot.className = 'conn-row-foot';
     const age = document.createElement('span');
     age.className = 'conn-age';
-    age.textContent = info ? ageText(info.last_event_age_ms) : '读取中…';
+    age.textContent = info ? ageText(info.last_event_age_ms) : '';
+    if (repairable) age.textContent = '请重新连接桌宠入口';
+    else if (hasError) age.textContent = '请先修复配置文件';
+    else if (disabledByConfig) age.textContent = '请在原工具启用 Hook';
+    else if (active && !fresh) age.textContent = item.key === 'codex' ? '用 /hooks 审核后新开会话' : '请在原工具新开会话测试';
     const btnGroup = document.createElement('span');
     btnGroup.className = 'conn-row-btns';
     if (!configured && anyInstalled) {
       const discBtn = document.createElement('button');
       discBtn.type = 'button';
       discBtn.className = 'pill-btn conn-btn conn-btn-ghost';
-      discBtn.disabled = connBusy !== '';
+      discBtn.disabled = readOnly;
       discBtn.textContent = '断开已接';
-      discBtn.title = hasError ? '断开已接入且正常的配置，跳过格式异常文件' : '断开已接入的配置';
-      discBtn.onclick = () => connAction('disconnect', item.key, hasError ? { skip_invalid: true } : null);
+      discBtn.title = hasError && !repairable ? '断开已接入且正常的配置，跳过格式异常文件' : '断开已接入的配置';
+      discBtn.onclick = () => connAction('disconnect', item.key, hasError && !repairable ? { skip_invalid: true } : {});
       btnGroup.append(discBtn);
     }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'pill-btn conn-btn';
     const nextAction = configured ? 'disconnect' : 'connect';
-    btn.disabled = connBusy !== '' || (nextAction === 'connect' && bundleBlocked);
+    btn.disabled = readOnly || (!configured && ((hasError && !repairable) || disabledByConfig));
     btn.textContent = connBusy === item.key
       ? '处理中…'
-      : configured ? '断开' : partial ? '补全接入' : hasError ? '重试' : '连接';
-    if (nextAction === 'connect' && bundleBlocked) {
+      : configured ? '断开' : repairable ? '修复接入' : partial ? '补全接入' : '连接';
+    if (bundleBlocked) {
       btn.title = meta?.bundle_warning || '请先将应用移入「应用程序」文件夹';
     }
-    btn.onclick = () => connAction(nextAction, item.key);
+    btn.onclick = () => {
+      if (nextAction === 'connect' && (connStatus[item.key].configured.needs_directory ?? !connStatus[item.key].configured.detected)) confirmConnAction('connect', item.key);
+      else connAction(nextAction, item.key);
+    };
     btnGroup.append(btn);
     foot.append(age, btnGroup);
 
     row.append(head, hint, foot);
     return row;
   });
-  listEl.replaceChildren(...rows);
+  // Updating an event's age must not detach a focused button.
+  rows.forEach((row, index) => {
+    const previous = listEl.children[index];
+    if (!previous) {
+      listEl.append(row);
+      return;
+    }
+    previous.querySelector('.conn-age').textContent = row.querySelector('.conn-age').textContent;
+    if (!previous.isEqualNode(row)) previous.replaceWith(row);
+  });
 
   const noteEl = el('conn-note');
   const dismissEl = el('conn-note-dismiss');
-  if (connActionMsg) {
+  const confirm = el('conn-confirm');
+  const cancel = el('conn-cancel');
+  confirm.hidden = cancel.hidden = !connConfirmation;
+  confirm.disabled = cancel.disabled = !connConfirmation;
+  dismissEl.hidden = true;
+  if (connConfirmation) {
+    noteEl.textContent = connConfirmation.text;
+    noteEl.dataset.kind = 'warn';
+    confirm.dataset.kind = connConfirmation.kind;
+    confirm.textContent = connConfirmation.kind === 'uninstall' ? '确认卸载' : '创建并连接';
+  } else if (connReadFailed) {
+    noteEl.textContent = '暂时读不到本机配置，正在重试。若持续失败，请在菜单栏刷新连接。';
+    noteEl.dataset.kind = 'warn';
+  } else if (connActionMsg) {
     noteEl.textContent = connActionMsg.text;
     noteEl.dataset.kind = connActionMsg.kind;
-    if (dismissEl) {
-      dismissEl.hidden = false;
-      dismissEl.onclick = () => {
-        connActionMsg = null;
-        renderConnPanel();
-      };
-    }
-  } else if (!connReachable) {
-    noteEl.textContent = '桥接暂不可达，正在重试…';
-    noteEl.dataset.kind = 'warn';
-    if (dismissEl) dismissEl.hidden = true;
+    dismissEl.hidden = false;
   } else {
-    noteEl.textContent = '监听 Hook 只上报脱敏状态：事件名、会话哈希、工具类别。不读取正文，不替你批准任何命令。';
+    noteEl.textContent = '「已配置」表示已写入 Hook。「已收到」统计本次启动以来的事件。桌宠只显示脱敏状态，不代批权限。';
     noteEl.dataset.kind = '';
-    if (dismissEl) dismissEl.hidden = true;
   }
 
   const uninstallBtn = el('conn-uninstall');
-  uninstallBtn.disabled = connBusy !== '';
-  uninstallBtn.textContent = connBusy === 'all' ? '卸载中…' : uninstallArmed ? '确认卸载？再点一次' : '全部卸载';
-  uninstallBtn.dataset.armed = String(uninstallArmed);
-  uninstallBtn.onclick = () => {
-    if (!uninstallArmed) {
-      uninstallArmed = true;
-      renderConnPanel();
-      return;
-    }
-    connAction('uninstall');
-  };
-
-  syncConnPanelHeight();
+  uninstallBtn.disabled = readOnly;
+  uninstallBtn.textContent = connBusy === 'all' ? '卸载中…' : '全部卸载';
+  if (syncHeight) syncConnPanelHeight();
 }
 
 function selectDrawerAgent(key) {
@@ -1245,6 +1369,36 @@ function bindControls() {
   el('toggle-conn').onclick = () => setConnOpen(!connOpen);
   el('close-conn').onclick = () => setConnOpen(false);
   connEl.addEventListener('pointerenter', showHud);
+  // A fast reply can put Disconnect directly under a second Connect click.
+  // Capture on the stable parent because replacing a button resets click.detail.
+  let lastPointerClick;
+  el('conn-list').addEventListener('click', (ev) => {
+    if (!ev.detail) return; // keyboard
+    const agent = ev.target.closest('button')?.closest('.conn-row')?.dataset.agent;
+    if (!agent) return;
+    if (agent === lastPointerClick?.agent && ev.timeStamp - lastPointerClick.time < 500) {
+      ev.stopPropagation();
+      return;
+    }
+    lastPointerClick = { agent, time: ev.timeStamp };
+  }, true);
+  el('conn-uninstall').onclick = () => confirmConnAction('uninstall');
+  el('conn-confirm').onclick = () => {
+    if (!connConfirmation) return;
+    const { kind, agent } = connConfirmation;
+    connAction(kind, agent, kind === 'uninstall' ? { confirm: true } : { confirm_missing: true });
+  };
+  el('conn-cancel').onclick = () => {
+    cancelConfirmation();
+    renderConnPanel();
+  };
+  el('conn-note-dismiss').onclick = () => {
+    connActionMsg = null;
+    renderConnPanel();
+  };
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && connConfirmation) el('conn-cancel').click();
+  });
   el('close-app').onclick = () => {
     window.webkit?.messageHandlers?.windowAction?.postMessage({ type: 'close' });
   };
@@ -1410,6 +1564,7 @@ function bindControls() {
   resizeHandleEl.addEventListener('lostpointercapture', endResizeDrag);
 
   window.addEventListener('blur', () => {
+    if (connConfirmation) el('conn-cancel').click();
     if (liveScaling) {
       finishScaleGesture({ sendEndScale: true, save: true });
     } else if (activeDragging) {
@@ -1442,23 +1597,26 @@ if (typeof ResizeObserver !== 'undefined') {
 setInterval(updateSocialAndRender, 250);
 
 const stream = new EventSource('/events');
-stream.onopen = () => {
-  linkEl.dataset.up = 'true';
-  linkEl.title = '本地桥接：在线';
-};
-stream.onerror = () => {
-  linkEl.dataset.up = 'false';
-  linkEl.title = '本地桥接：重连中';
-};
-stream.onmessage = ({ data }) => {
-  const info = JSON.parse(data);
+function applyStreamSnapshot(agents) {
+  linkEl.dataset.up = String(Boolean(agents));
+  linkEl.title = agents ? '本地桥接：在线' : '本地桥接：等待恢复';
   for (const [key, pet] of pets) {
-    const next = info.agents?.[key];
-    if (!next) continue;
-    pet.state = next.state;
-    pet.tool = next.tool || '';
-    pet.card.dataset.state = next.state;
-    pet.card.style.setProperty('--state', (STATE_META[next.state] || STATE_META.idle)[1]);
+    const next = agents?.[key];
+    pet.state = typeof next?.state === 'string' && Object.hasOwn(STATE_META, next.state) ? next.state : 'idle';
+    pet.tool = typeof next?.tool === 'string' ? next.tool : '';
+    pet.card.dataset.state = pet.state;
+    pet.card.style.setProperty('--state', STATE_META[pet.state][1]);
   }
   updateSocialAndRender();
+}
+
+stream.onerror = () => applyStreamSnapshot(null);
+stream.onmessage = ({ data }) => {
+  let agents;
+  try {
+    agents = JSON.parse(data)?.agents;
+  } catch {
+    // A broken snapshot must not leave a stale action request on screen.
+  }
+  applyStreamSnapshot(agents);
 };

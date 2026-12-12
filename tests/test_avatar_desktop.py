@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 from urllib.request import urlopen
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
@@ -129,6 +130,22 @@ class Privacy(unittest.TestCase):
         for agent in ("workbuddy", "claude"):
             self.assertIsNone(project(agent, dict(session_id="x", hook_event_name="Notification", notification_type="idle_prompt")))
             self.assertIsNone(project(agent, dict(session_id="x", hook_event_name="Notification")))
+
+    def test_explicit_question_waits_then_resumes_without_leaking_choices(self):
+        for agent, tool in (("workbuddy", "AskUserQuestion"), ("workbuddy", "ask_followup_question"),
+                            ("claude", "AskUserQuestion"), ("codex", "request_user_input")):
+            with self.subTest(agent=agent, tool=tool):
+                raw = dict(session_id="private", hook_event_name="PreToolUse", tool_name=tool,
+                           tool_input={"questions": ["SECRET"]})
+                bridge = Bridge()
+                bridge.put(project(agent, raw))
+                snap = bridge.snapshot()
+                self.assertEqual(snap["agents"][agent], {"state": "waiting", "tool": "Ask", "sessions": 1})
+                self.assertNotIn("SECRET", json.dumps(snap))
+                bridge.put(project(agent, dict(raw, hook_event_name="PostToolUse")))
+                self.assertEqual(bridge.snapshot()["agents"][agent]["state"], "thinking")
+        self.assertEqual(wb_project(dict(session_id="x", hook_event_name="PreToolUse",
+                                         tool_name="UnknownQuestion"))["tool"], "Other")
 
     def test_unknown_event(self):
         self.assertIsNone(wb_project(dict(session_id="x", hook_event_name="unknown")))
@@ -436,6 +453,11 @@ class HookManagement(unittest.TestCase):
     """Semantic install/status/uninstall against a throwaway HOME."""
 
     def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPEN_BOT_AVATAR_PORT"):
+            os.environ.pop(key, None)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
@@ -833,6 +855,15 @@ class PortIsolation(unittest.TestCase):
             finally:
                 os.environ.pop("OPEN_BOT_AVATAR_HOME", None)
 
+    def test_late_start_after_parent_exit_never_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run([sys.executable, "-B", str(ROOT / "app/bridge/bridge.py")],
+                                  env=dict(os.environ, OPEN_BOT_AVATAR_HOME=tmp, OPEN_BOT_AVATAR_PARENT_PID="0"),
+                                  capture_output=True, timeout=3)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(proc.stdout)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_bridge_lock_prevents_second_instance_clobbering_runtime(self):
         bridge_script = str(ROOT / "app" / "bridge" / "bridge.py")
         with tempfile.TemporaryDirectory() as tmp:
@@ -872,6 +903,11 @@ class PortIsolation(unittest.TestCase):
 
 class AdminApi(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPEN_BOT_AVATAR_PORT"):
+            os.environ.pop(key, None)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
@@ -894,6 +930,8 @@ class AdminApi(unittest.TestCase):
         self.loop.join()
 
     def admin(self, path, body=None):
+        if body is not None and "revision" not in body:
+            body = dict(body, revision=self.admin("/admin/status")[1]["_meta"]["revision"])
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         if body is None:
             conn.request("GET", path)
@@ -940,10 +978,113 @@ class AdminApi(unittest.TestCase):
     def test_uninstall_all_removes_helper(self):
         self.admin("/admin/connect", {"agent": "codex"})
         self.assertTrue((self.home / "support/helper/avatar-hook").exists())
-        code, out = self.admin("/admin/uninstall", {})
+        for invalid in ({}, {"confirm": "true"}, {"confirm": 1}):
+            self.assertEqual(self.admin("/admin/uninstall", invalid)[0], 409)
+            self.assertTrue((self.home / ".codex/hooks.json").exists())
+        code, out = self.admin("/admin/uninstall", {"confirm": True})
         self.assertEqual(code, 200)
         self.assertFalse((self.home / "support/helper/avatar-hook").exists())
         self.assertFalse((self.home / ".codex/hooks.json").exists())
+
+    def test_uninstall_invalid_last_target_leaves_all_clients_and_helper_intact(self):
+        for agent in AGENTS:
+            self.assertEqual(self.admin("/admin/connect", {"agent": agent})[0], 200)
+        (self.home / ".gemini/config/hooks.json").write_text("{")
+        before = {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        self.assertNotEqual(self.admin("/admin/uninstall", {"confirm": True})[0], 200)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()})
+
+    def test_stale_target_confirmation_cannot_write_a_different_directory(self):
+        revision = self.admin("/admin/status")[1]["_meta"]["revision"]
+        (self.home / "support").mkdir()
+        new = self.home / "different location"
+        (self.home / "support/config.json").write_text(json.dumps({"codexConfigDir": str(new)}))
+        code, out = self.admin("/admin/connect", {"agent": "codex", "confirm_missing": True, "revision": revision})
+        self.assertEqual((code, out["code"]), (409, "targets_changed"))
+        self.assertFalse(new.exists())
+
+    def test_confirmation_cannot_follow_a_switched_profile_alias(self):
+        a, b = self.home / "first", self.home / "second"
+        a.mkdir()
+        b.mkdir()
+        current = self.home / "current"
+        current.symlink_to(a, target_is_directory=True)
+        os.environ["CODEX_HOME"] = str(current)
+        revision = self.admin("/admin/status")[1]["_meta"]["revision"]
+        current.unlink()
+        current.symlink_to(b, target_is_directory=True)
+        code, out = self.admin("/admin/connect", {"agent": "codex", "revision": revision})
+        self.assertEqual((code, out["code"]), (409, "targets_changed"))
+        self.assertFalse((a / "hooks.json").exists())
+        self.assertFalse((b / "hooks.json").exists())
+
+    def test_t3_does_not_bypass_main_directory_confirmation(self):
+        t3 = self.home / ".t3/userdata/providers/antigravity/test/config"
+        t3.mkdir(parents=True)
+        primary = self.home / ".gemini/config"
+        primary.rmdir()
+        cfg = self.admin("/admin/status")[1]["antigravity"]["configured"]
+        self.assertTrue(cfg["detected"])
+        self.assertTrue(cfg["needs_directory"])
+        self.assertEqual(self.admin("/admin/connect", {"agent": "antigravity"})[0], 409)
+        self.assertFalse(primary.exists())
+        self.assertFalse((t3 / "hooks.json").exists())
+
+    def test_missing_directory_needs_explicit_confirmation(self):
+        target = self.home / ".codex"
+        target.rmdir()
+        for data in ({"agent": "codex"}, {"agent": "codex", "confirm_missing": "false"}):
+            self.assertEqual(self.admin("/admin/connect", data)[0], 409)
+            self.assertFalse(target.exists())
+        self.assertEqual(self.admin("/admin/connect", {"agent": "codex", "confirm_missing": True})[0], 200)
+        self.assertTrue((target / "hooks.json").is_file())
+
+    def test_disconnect_clears_only_its_pending_bubble_and_host(self):
+        for agent in ("claude", "codex"):
+            self.assertEqual(self.admin("/admin/connect", {"agent": agent})[0], 200)
+            self.httpd.bridge.put(dict(agent=agent, session="f" * 12, event="PermissionRequest"),
+                                  host_bundle_id="com.apple.Terminal")
+        self.assertEqual(self.admin("/admin/disconnect", {"agent": "claude"})[0], 200)
+        late = dict(agent="claude", session="f" * 12, event="PermissionRequest")
+        self.httpd.bridge.put(late, host_bundle_id="com.apple.Terminal")
+        agents = self.admin("/state")[1]["agents"]
+        self.assertEqual(agents["claude"]["state"], "idle")
+        self.assertEqual(agents["codex"]["state"], "waiting")
+        self.assertIsNone(self.admin("/admin/host?agent=claude")[1]["bundle_id"])
+        self.assertEqual(self.admin("/admin/status")[1]["claude"]["events_received"], 1)
+        self.assertEqual(self.admin("/admin/connect", {"agent": "claude"})[0], 200)
+        self.httpd.bridge.put(late)
+        self.assertEqual(self.admin("/state")[1]["agents"]["claude"]["state"], "waiting")
+
+    def test_preview_never_modifies_an_existing_install(self):
+        self.assertEqual(self.admin("/admin/connect", {"agent": "codex"})[0], 200)
+        target = self.home / ".codex/hooks.json"
+        before = target.read_bytes()
+        for bundle in ("/Volumes/x/O.app", "/tmp/AppTranslocation/uuid/d/O.app"):
+            self.httpd.app_bundle = bundle
+            for action in ("disconnect", "uninstall"):
+                self.assertEqual(self.admin("/admin/" + action, {"agent": "codex", "confirm": True})[0], 409)
+            self.assertEqual(before, target.read_bytes())
+            self.assertTrue((self.home / "support/helper/avatar-hook").exists())
+
+    def test_missing_helper_reported_then_repaired(self):
+        self.assertEqual(self.admin("/admin/connect", {"agent": "claude"})[0], 200)
+        (self.home / "support/helper/avatar-hook").unlink()
+        cfg = self.admin("/admin/status")[1]["claude"]["configured"]
+        self.assertFalse(cfg["installed"])
+        self.assertTrue(cfg["any_installed"])
+        self.assertIn("入口", cfg["error"])
+        self.assertEqual(self.admin("/admin/connect", {"agent": "claude"})[0], 200)
+        self.assertTrue(self.admin("/admin/status")[1]["claude"]["configured"]["installed"])
+
+    def test_corrupt_override_visible_without_writing_default_settings(self):
+        (self.home / "support").mkdir()
+        (self.home / "support/config.json").write_text("{")
+        code, status = self.admin("/admin/status")
+        self.assertEqual(code, 200)
+        self.assertTrue(status["claude"]["configured"]["error"])
+        self.assertNotEqual(self.admin("/admin/connect", {"agent": "claude"})[0], 200)
+        self.assertFalse((self.home / ".claude/settings.json").exists())
 
     def test_host_bundle_tracking_and_validation(self):
         # Initially idle with no host bundle recorded for codex.

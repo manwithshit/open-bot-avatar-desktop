@@ -5,7 +5,7 @@
 
 # 桌宠小聚落 · Open Bot Avatar Desktop
 
-写文档时，WorkBuddy 可能已经停下来等你确认命令。把它连到桌面上的绿猫，等头顶冒出「等你确认」再双击切回原窗口。一组桌宠可以同时显示四个 AI 工具的活动，空闲的伙伴还会转头看向有消息的那一只。
+写文档时，WorkBuddy 可能已经停下来等你确认命令。把它连到桌面上的绿猫，收到权限请求时就能看到「等你确认」。双击宠物可切回对应应用。一组桌宠可以同时显示四个 AI 工具的活动，空闲的伙伴还会转头看向有消息的那一只。
 
 <p align="center">
   <a href="#安装与首次连接">安装与首次连接</a> ·
@@ -13,6 +13,8 @@
   <a href="#连接隐私与卸载">连接与隐私</a> ·
   <a href="#测试与兼容性">测试与兼容性</a>
 </p>
+
+> **本地候选版 1.0.5 RC1** 尚未发布。下方 1.0.4 下载说明和截图对应原公开版。候选版新增的操作提示和验证入口见[发布前检查](docs/release-check.md)。
 
 ## 真实界面
 
@@ -69,7 +71,7 @@
 
 ## 从源码构建
 
-在 Apple Silicon Mac 上准备 macOS SDK、Swift 编译器、Node、npm 和 uv（含 uvx，用于生成 Finder 磁盘映像）。仓库包含前端源码与固定版本的上游渲染器；构建时下载带 SHA-256 校验的 ARM64 Python 运行时。
+在 Apple Silicon Mac 上准备 macOS SDK、Swift 编译器、Node（本次验证用 22.22.2）、npm 和 uv（含 uvx，用于生成 Finder 磁盘映像）。仓库包含前端源码与固定版本的上游渲染器；构建时下载带 SHA-256 校验的 ARM64 Python 运行时。
 
 ```sh
 npm ci
@@ -77,7 +79,7 @@ npm run fetch:runtime
 bash scripts/package-dmg.sh
 ```
 
-输出位于 `build/out/`。本仓库桌面版代码遵循 [MIT 协议](LICENSE)；渲染器与角色定义源自 [Dominik Scholz 的 open-bot-avatar](https://github.com/DominikScholz/open-bot-avatar/tree/e10afe49d46da8ffcc6545f5d6e8ba1de4ea8c5d)，遵循 [上游 MIT 许可](licenses/UPSTREAM-MIT-LICENSE)；随包独立 Python 运行时及相关静态/内置组件（CPython 3.12.12、OpenSSL 3.5.4、SQLite 3.50.4、Expat 2.6.3、libffi、bzip2、XZ/liblzma、mpdecimal 4.0.0、libuuid、HACL*、Lucent `dtoa` 及 CPython 纳入组件声明；zlib 动态链接至 macOS 系统库）的完整许可正文见 [CPYTHON-PSF-LICENSE.txt](licenses/CPYTHON-PSF-LICENSE.txt) 与 [THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt)。
+普通构建输出位于 `build/out/`。如需在本机跑完整回归并生成独立候选包，完成前两步后运行 `npm run check:release`，结果位于 `build/candidates/<本次运行目录>/`。本仓库桌面版代码遵循 [MIT 协议](LICENSE)；渲染器与角色定义源自 [Dominik Scholz 的 open-bot-avatar](https://github.com/DominikScholz/open-bot-avatar/tree/e10afe49d46da8ffcc6545f5d6e8ba1de4ea8c5d)，遵循 [上游 MIT 许可](licenses/UPSTREAM-MIT-LICENSE)；随包独立 Python 运行时及相关静态/内置组件（CPython 3.12.12、OpenSSL 3.5.4、SQLite 3.50.4、Expat 2.6.3、libffi、bzip2、XZ/liblzma、mpdecimal 4.0.0、libuuid、HACL*、Lucent `dtoa` 及 CPython 纳入组件声明；zlib 动态链接至 macOS 系统库）的完整许可正文见 [CPYTHON-PSF-LICENSE.txt](licenses/CPYTHON-PSF-LICENSE.txt) 与 [THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt)。
 
 ## 测试与兼容性
 

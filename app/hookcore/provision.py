@@ -8,6 +8,8 @@ need Xcode, the Command Line Tools, or a system Python.
 """
 import os
 from pathlib import Path
+import stat
+import tempfile
 
 from .projection import support_dir
 
@@ -61,6 +63,65 @@ def is_stable_bundle_location(app_bundle=None):
     return bundle_location_warning(app_bundle) is None
 
 
+def atomic_write(path, content, mode, *, create_only=False):
+    """Publish a complete file, removing the private temporary file on failure."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(content)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), mode)
+            tmp.close()
+            if create_only:
+                os.link(tmp_path, path)
+            else:
+                os.replace(tmp_path, path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _helper_snapshot(path):
+    if path.parent.is_symlink():
+        raise ValueError(f"请先检查 Hook 助手目录的符号链接：{path.parent}")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"保留符号链接或非常规文件，请先检查 Hook 助手：{path}")
+    return path.read_bytes(), stat.S_IMODE(info.st_mode)
+
+
+def _update_helper_files(updates):
+    # Validate both files first. Roll back the first if the second cannot be
+    # changed, but never restore over a later edit made by another process.
+    before = {path: _helper_snapshot(path) for path in updates}
+    changed = []
+    try:
+        for path, desired in updates.items():
+            if before[path] == desired:
+                continue
+            if _helper_snapshot(path) != before[path]:
+                raise RuntimeError(f"Hook 助手已被其他程序修改：{path}")
+            if desired is None:
+                path.unlink()
+            else:
+                atomic_write(path, *desired, create_only=before[path] is None)
+            changed.append(path)
+    except Exception as exc:
+        for path in reversed(changed):
+            try:
+                if _helper_snapshot(path) != updates[path]:
+                    raise RuntimeError("文件已被其他程序修改")
+                if before[path] is None:
+                    path.unlink()
+                else:
+                    atomic_write(path, *before[path], create_only=updates[path] is None)
+            except (OSError, ValueError, RuntimeError) as err:
+                raise RuntimeError(f"Hook 助手恢复失败，请检查 {path}（{err}）") from exc
+        raise RuntimeError(f"无法更新 Hook 助手，请检查访问权限后重试（{exc}）") from exc
+
+
 def ensure_helper(app_bundle=None, allow_ephemeral=False):
     """Create/refresh helper + app pointer. Returns the stable helper path."""
     if app_bundle is None:
@@ -70,42 +131,26 @@ def ensure_helper(app_bundle=None, allow_ephemeral=False):
         if warning:
             raise ValueError(warning)
     directory = support_dir()
-    helper_dir = directory / "helper"
-    helper_dir.mkdir(parents=True, exist_ok=True)
-    helper = helper_dir / "avatar-hook"
-    if helper.is_symlink():
-        raise ValueError(f"保留现有符号链接，未覆盖 Hook 助手：{helper}")
-    needs_write = (
-        not helper.is_file()
-        or helper.read_text() != HELPER_BODY
-        or not os.access(helper, os.X_OK)
-    )
-    if needs_write:
-        tmp = helper.with_suffix(".tmp")
-        tmp.write_text(HELPER_BODY)
-        tmp.chmod(0o755)
-        os.replace(tmp, helper)
-        os.chmod(helper, 0o755)
+    helper = directory / "helper" / "avatar-hook"
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    _update_helper_files({
+        helper: (HELPER_BODY.encode(), 0o700),
+        directory / "app-path": (str(app_bundle).encode(), 0o600),
+    })
     if not os.access(helper, os.X_OK):
         raise OSError(f"Hook 助手缺少可执行权限：{helper}")
-    pointer = directory / "app-path"
-    value = str(app_bundle)
-    if not pointer.exists() or pointer.read_text() != value:
-        tmp = pointer.with_suffix(".tmp")
-        tmp.write_text(value)
-        os.replace(tmp, pointer)
     return str(helper)
 
 
 def remove_helper():
-    """Remove our helper and pointer on full uninstall (never other files)."""
+    """Delete only the managed files, reporting failures to the caller."""
     directory = support_dir()
-    for rel in ("helper/avatar-hook", "app-path"):
-        try:
-            (directory / rel).unlink()
-        except OSError:
-            pass
+    _update_helper_files({
+        directory / "helper" / "avatar-hook": None,
+        directory / "app-path": None,
+    })
     try:
         (directory / "helper").rmdir()
     except OSError:
+        # Other files may live here. Leaving the directory is harmless.
         pass

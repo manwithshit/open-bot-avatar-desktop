@@ -49,10 +49,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     private var bridgeStderrHandle: FileHandle?
     private var bridgeBaseURL: URL?
     private var bridgeGeneration: UInt64 = 0
+    private var bridgeLaunching = false
     private var handledTerminatedGeneration: UInt64 = 0
     private var bridgeStartedAt: TimeInterval = 0
     private var bridgeRestartCount = 0
     private var navRetryCount = 0
+    private var activeNavigation: WKNavigation?
     private var webCrashTimes: [TimeInterval] = []
     private var isExternalBridge = false
     private var isShuttingDown = false
@@ -63,10 +65,27 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     private var isSelfCheck: Bool {
         CommandLine.arguments.contains("--self-check")
     }
+    private var selfCheckHome: URL?
+    private var selfCheckPassed = false
+
+    // HOME alone does not isolate a macOS app's bundle-scoped defaults.
+    private var preferences: UserDefaults? { isSelfCheck ? nil : .standard }
+
+    private func failSelfCheck(_ reason: String) -> Never {
+        isShuttingDown = true
+        fputs("self_check_failed: \(reason)\n", stderr)
+        fflush(stderr)
+        stopBridge()
+        releaseInstanceLock()
+        exit(1)
+    }
 
     // MARK: - Single-instance lock & support directory
 
     private func supportDirectoryURL() -> URL {
+        if let home = selfCheckHome {
+            return home.appendingPathComponent("support", isDirectory: true)
+        }
         if let env = ProcessInfo.processInfo.environment["OPEN_BOT_AVATAR_HOME"], !env.isEmpty {
             return URL(fileURLWithPath: env, isDirectory: true)
         }
@@ -84,14 +103,14 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         return arg
     }
 
-    private func acquireInstanceLock() -> Bool {
+    private func acquireInstanceLock() throws -> Bool {
         if explicitLoopbackArg() != nil || CommandLine.arguments.contains("--allow-multiple") {
             return true
         }
         let dir = supportDirectoryURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let lockPath = dir.appendingPathComponent("app.lock").path
-        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
         if fd < 0 {
             if errno == EWOULDBLOCK || errno == EAGAIN {
                 DistributedNotificationCenter.default().postNotificationName(
@@ -102,7 +121,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                 )
                 return false
             }
-            return true
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
         }
         _ = Darwin.ftruncate(fd, 0)
         let pidText = "\(ProcessInfo.processInfo.processIdentifier)\n"
@@ -117,6 +141,10 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         if instanceLockFd >= 0 {
             Darwin.close(instanceLockFd)
             instanceLockFd = -1
+        }
+        if let home = selfCheckHome {
+            try? FileManager.default.removeItem(at: home)
+            selfCheckHome = nil
         }
     }
 
@@ -310,18 +338,26 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     private func loadPageWithFreshState(_ url: URL) {
         guard let webView = page else { return }
         installUserScripts(on: webView.configuration.userContentController)
-        if isDrawerOpen {
-            isDrawerOpen = false
-            applyWindowSize(animate: false)
-        } else {
-            applyWindowSize(animate: false)
-        }
+        isDrawerOpen = false
+        applyWindowSize(animate: false)
+        windowDragging = false
+        jsDragging = false
+        dragIdleSince = nil
+        hitRects.removeAll()
+        contentBounds = nil
+        window.ignoresMouseEvents = true
         lastScreenOverhang = (-1, -1, -1)
-        webView.load(URLRequest(url: url))
+        activeNavigation = webView.load(URLRequest(url: url, timeoutInterval: 8))
         window?.orderFrontRegardless()
     }
 
     private func launchOwnBridge() {
+        // A second refresh must not race the first child's exclusive bridge lock.
+        guard !isShuttingDown, !bridgeLaunching else { return }
+        bridgeLaunching = true
+        activeNavigation = nil
+        bridgeBaseURL = nil
+        activateSeq &+= 1
         bridgeGeneration &+= 1
         let gen = bridgeGeneration
         let previousProc = bridgeProcess
@@ -352,6 +388,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
             return
         }
 
+        let sandboxHome = selfCheckHome
         bridgeQueue.async { [weak self] in
             guard let self = self else { return }
             previousErr?.readabilityHandler = nil
@@ -363,6 +400,16 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
             proc.arguments = ["-I", "-B", script.path]
             var env = ProcessInfo.processInfo.environment
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            // The user may quit before the child has reached Python's main().
+            env["OPEN_BOT_AVATAR_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+            if let home = sandboxHome {
+                env["HOME"] = home.path
+                env["OPEN_BOT_AVATAR_HOME"] = home.appendingPathComponent("support").path
+                for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPEN_BOT_AVATAR_PORT"] {
+                    env.removeValue(forKey: key)
+                }
+                proc.arguments?.append(contentsOf: ["--port", "0"])
+            }
             proc.environment = env
 
             let outPipe = Pipe()
@@ -426,13 +473,14 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                     self.handleBridgeTerminated(proc, generation: gen, force: true)
                     return
                 }
+                self.bridgeLaunching = false
                 self.bridgeProcess = proc
                 self.bridgeStderrHandle = errHandle
                 self.bridgeStartedAt = ProcessInfo.processInfo.systemUptime
                 self.navRetryCount = 0
                 if let url = URL(string: "http://127.0.0.1:\(boundPort)/") {
                     self.bridgeBaseURL = url
-                    self.setBridgeStatusLabel("状态正常")
+                    self.setBridgeStatusLabel("界面加载中…")
                     self.loadPageWithFreshState(url)
                 }
             }
@@ -441,13 +489,11 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
     private func handleBridgeStartFailure(reason: String, generation: UInt64) {
         guard !isShuttingDown, bridgeGeneration == generation, handledTerminatedGeneration != generation else { return }
+        bridgeLaunching = false
         handledTerminatedGeneration = generation
         setBridgeStatusLabel("启动失败")
         if isSelfCheck {
-            fputs("bridge_start_failed: \(reason)\n", stderr)
-            fflush(stderr)
-            stopBridge()
-            exit(1)
+            failSelfCheck("bridge_start_failed: \(reason)")
         }
         showRecoveryAlert(title: "桌宠小聚落启动失败", detail: reason) { [weak self] in
             self?.bridgeRestartCount = 0
@@ -458,6 +504,10 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     private func handleBridgeTerminated(_ proc: Process, generation: UInt64, force: Bool) {
         guard !isShuttingDown, bridgeGeneration == generation, handledTerminatedGeneration != generation else { return }
         guard force || bridgeProcess === proc else { return }
+        bridgeLaunching = false
+        activeNavigation = nil
+        bridgeBaseURL = nil
+        activateSeq &+= 1
         handledTerminatedGeneration = generation
         if bridgeProcess === proc {
             bridgeProcess = nil
@@ -467,8 +517,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         bridgeStderrHandle = nil
 
         if isSelfCheck {
-            NSApp.terminate(nil)
-            return
+            failSelfCheck("bridge_exited: \(proc.terminationStatus)")
         }
 
         if bridgeStartedAt > 0 && ProcessInfo.processInfo.systemUptime - bridgeStartedAt > 30 {
@@ -533,6 +582,9 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
+                if let self = self, self.isSelfCheck, !self.selfCheckPassed {
+                    self.failSelfCheck("interrupted")
+                }
                 self?.isShuttingDown = true
                 self?.stopBridge()
                 self?.releaseInstanceLock()
@@ -619,13 +671,17 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
     private func installUserScripts(on controller: WKUserContentController) {
         controller.removeAllUserScripts()
+        currentScale = defaultScale
         var savedLiteral = "null"
-        if let raw = UserDefaults.standard.string(forKey: prefsKey),
+        if let raw = preferences?.string(forKey: prefsKey),
+           raw.utf8.count <= 16384,
            let data = raw.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: data) {
-            savedLiteral = raw.replacingOccurrences(of: "</", with: "<\\/")
-            if let dict = parsed as? [String: Any], let s = dict["scale"] as? NSNumber {
-                currentScale = clampedScale(CGFloat(s.doubleValue))
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let encoded = try? JSONSerialization.data(withJSONObject: raw, options: .fragmentsAllowed),
+           let quoted = String(data: encoded, encoding: .utf8) {
+            savedLiteral = "JSON.parse(\(quoted))"
+            if let s = dict["scale"] as? NSNumber, CFGetTypeID(s) != CFBooleanGetTypeID(), s.doubleValue.isFinite {
+                currentScale = round(100 * clampedScale(CGFloat(s.doubleValue))) / 100
             }
         }
 
@@ -704,8 +760,22 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard acquireInstanceLock() else {
-            exit(0)
+        do {
+            if isSelfCheck {
+                let home = FileManager.default.temporaryDirectory.appendingPathComponent("oba-check-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                selfCheckHome = home
+            }
+            guard try acquireInstanceLock() else { exit(0) }
+        } catch {
+            if isSelfCheck { failSelfCheck("support_directory: \(error.localizedDescription)") }
+            showRecoveryAlert(
+                title: "无法打开桌宠设置目录",
+                detail: "请检查 \(supportDirectoryURL().path) 的写入权限，再点重试。\n\(error.localizedDescription)"
+            ) { [weak self] in
+                DispatchQueue.main.async { self?.applicationDidFinishLaunching(notification) }
+            }
+            return
         }
 
         currentScale = defaultScale
@@ -727,7 +797,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
         // Test aid: --move-to X,Y pins the window origin (bottom-left coords).
         if let idx = CommandLine.arguments.firstIndex(of: "--move-to"), idx + 2 < CommandLine.arguments.count,
-           let mx = Double(CommandLine.arguments[idx + 1]), let my = Double(CommandLine.arguments[idx + 2]) {
+           let mx = Double(CommandLine.arguments[idx + 1]), let my = Double(CommandLine.arguments[idx + 2]),
+           abs(mx) < 1_000_000, abs(my) < 1_000_000 {
             window.setFrameOrigin(NSPoint(x: mx, y: my))
         } else if !isSelfCheck, let saved = loadSavedWindowOrigin(for: size) {
             window.setFrameOrigin(saved)
@@ -755,6 +826,10 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         if isSelfCheck {
             print("window_id=\(window.windowNumber)")
             fflush(stdout)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self = self, !self.selfCheckPassed else { return }
+                self.failSelfCheck("timed_out")
+            }
         }
 
         // URL resolution: explicit loopback arg (dev/self-check) → own bundled bridge (async).
@@ -766,8 +841,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
             baseComps.fragment = nil
             bridgeBaseURL = baseComps.url
             setBridgeStatusLabel("外部连接")
-            page.load(URLRequest(url: url))
-            window.orderFrontRegardless()
+            loadPageWithFreshState(url)
         } else {
             launchOwnBridge()
         }
@@ -873,11 +947,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
 
     private func saveWindowOrigin(_ origin: NSPoint) {
         let clamped = clampedWindowOrigin(origin, for: window.frame.size)
-        UserDefaults.standard.set([Double(clamped.x), Double(clamped.y)], forKey: originKey)
+        preferences?.set([Double(clamped.x), Double(clamped.y)], forKey: originKey)
     }
 
     private func loadSavedWindowOrigin(for size: NSSize) -> NSPoint? {
-        guard let coords = UserDefaults.standard.array(forKey: originKey) as? [Double], coords.count == 2 else {
+        guard let coords = preferences?.array(forKey: originKey) as? [Double], coords.count == 2,
+              coords.allSatisfy({ $0.isFinite }) else {
             return nil
         }
         let origin = NSPoint(x: round(coords[0]), y: round(coords[1]))
@@ -1083,8 +1158,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                 if let prefs = dict["prefs"] as? String,
                    prefs.utf8.count <= 16384,
                    let data = prefs.data(using: .utf8),
-                   (try? JSONSerialization.jsonObject(with: data)) != nil {
-                    UserDefaults.standard.set(prefs, forKey: prefsKey)
+                   (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil {
+                    preferences?.set(prefs, forKey: prefsKey)
                 }
             case "activateAgent":
                 if let agent = dict["agent"] as? String {
@@ -1370,6 +1445,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     }
 
     func windowWillClose(_ notification: Notification) {
+        if isSelfCheck && !selfCheckPassed { failSelfCheck("closed_before_check") }
         isShuttingDown = true
         pointerTimer?.invalidate()
         pointerTimer = nil
@@ -1379,6 +1455,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if isSelfCheck && !selfCheckPassed { failSelfCheck("terminated_before_check") }
         isShuttingDown = true
         stopBridge()
         releaseInstanceLock()
@@ -1398,45 +1475,45 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         decisionHandler(.allow)
     }
 
-    private func handleNavigationFailure(_ error: Error) {
+    private func handleNavigationFailure(_ error: Error, navigation: WKNavigation?) {
+        guard !isShuttingDown, let navigation = navigation, activeNavigation === navigation else { return }
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
             return
         }
-        guard !isShuttingDown else { return }
+        setBridgeStatusLabel("界面加载失败")
         navRetryCount += 1
         if navRetryCount <= 2, let url = bridgeBaseURL {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self = self, !self.isShuttingDown else { return }
-                self.page?.load(URLRequest(url: url))
+                guard let self = self, !self.isShuttingDown, self.activeNavigation === navigation else { return }
+                self.loadPageWithFreshState(url)
             }
             return
         }
         if isSelfCheck {
-            fputs("navigation_failed: \(error.localizedDescription)\n", stderr)
-            fflush(stderr)
-            stopBridge()
-            exit(1)
+            failSelfCheck("navigation_failed: \(error.localizedDescription)")
         }
         showRecoveryAlert(title: "桌宠界面加载失败", detail: error.localizedDescription) { [weak self] in
             self?.navRetryCount = 0
             if let self = self, !self.isExternalBridge {
                 self.launchOwnBridge()
             } else if let url = self?.bridgeBaseURL {
-                self?.page?.load(URLRequest(url: url))
+                self?.loadPageWithFreshState(url)
             }
         }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        handleNavigationFailure(error)
+        handleNavigationFailure(error, navigation: navigation)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        handleNavigationFailure(error)
+        handleNavigationFailure(error, navigation: navigation)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard !isShuttingDown else { return }
+        if isSelfCheck { failSelfCheck("web_process_exited") }
         windowDragging = false
         jsDragging = false
         dragIdleSince = nil
@@ -1447,11 +1524,9 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
         let now = ProcessInfo.processInfo.systemUptime
         webCrashTimes = webCrashTimes.filter { now - $0 < 30 }
         webCrashTimes.append(now)
-        if webCrashTimes.count <= 3 || isSelfCheck {
+        if webCrashTimes.count <= 3 {
             if let url = bridgeBaseURL {
                 loadPageWithFreshState(url)
-            } else {
-                webView.reload()
             }
         } else {
             showRecoveryAlert(
@@ -1461,20 +1536,20 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                 self?.webCrashTimes.removeAll()
                 if let url = self?.bridgeBaseURL {
                     self?.loadPageWithFreshState(url)
-                } else {
-                    self?.page?.reload()
                 }
             }
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        navRetryCount = 0
+        guard let navigation = navigation, activeNavigation === navigation, !isShuttingDown else { return }
         syncHudOffset()
         if isSelfCheck {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                guard self.activeNavigation === navigation, !self.isShuttingDown else { return }
                 let js = "JSON.stringify({bridge:document.querySelector('#link')?.dataset.up,state:document.querySelector('#eyebrow')?.textContent||'COLONY',canvas:!!document.querySelector('.pet canvas'),agents:Object.fromEntries([...document.querySelectorAll('.pet')].map(p=>[p.dataset.agent,p.dataset.state])),width:innerWidth,height:innerHeight,frames:window.frameStats(),graphics:window.graphicsCheck})"
                 webView.evaluateJavaScript(js) { answer, _ in
+                    guard self.activeNavigation === navigation, !self.isShuttingDown else { return }
                     let transparent = !self.window.isOpaque && self.window.backgroundColor == .clear
                     let spaces = self.window.collectionBehavior.contains(.canJoinAllSpaces)
                     let floating = self.window.level == .floating
@@ -1483,11 +1558,38 @@ final class Companion: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavi
                     let anotherAppActive = NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier
                     print("transparent=\(transparent) spaces=\(spaces) floating=\(floating) visible=\(visible) unobscured=\(unobscured) anotherAppActive=\(anotherAppActive) hitRects=\(self.hitRects.count) page=\(answer ?? "")")
                     fflush(stdout)
+                    guard transparent, spaces, floating, visible, self.hitRects.count >= Self.allowedAgents.count,
+                          let json = answer as? String, let data = json.data(using: .utf8),
+                          let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          result["bridge"] as? String == "true", result["canvas"] as? Bool == true,
+                          let agents = result["agents"] as? [String: String], Set(agents.keys) == Self.allowedAgents,
+                          let frames = result["frames"] as? [String: Any], (frames["samples"] as? Int ?? 0) > 0,
+                          let graphics = result["graphics"] as? [String: Any], (graphics["calls"] as? Int ?? 0) > 0,
+                          let pets = graphics["pets"] as? [String: Int],
+                          Self.allowedAgents.allSatisfy({ (pets[$0] ?? 0) > 0 }) else {
+                        self.failSelfCheck("missing_window_bridge_or_render")
+                    }
+                    self.selfCheckPassed = true
                     if !CommandLine.arguments.contains("--capture") {
                         self.window.close()
                     }
                 }
             }
+            return
+        }
+        // WKWebView can finish an empty page after a missing script or JS error.
+        // The colony sends its hit regions only after it has mounted its pets.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, self.activeNavigation === navigation, !self.isShuttingDown else { return }
+            guard self.hitRects.count >= Self.allowedAgents.count else {
+                let error = NSError(domain: "OpenBotAvatar", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "未能加载四只桌宠。请重试，若仍未显示，请从安装包重新安装。"
+                ])
+                self.handleNavigationFailure(error, navigation: navigation)
+                return
+            }
+            self.navRetryCount = 0
+            self.setBridgeStatusLabel(self.isExternalBridge ? "外部连接" : "界面已就绪")
         }
     }
 }

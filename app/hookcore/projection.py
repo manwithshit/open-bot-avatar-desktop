@@ -73,6 +73,14 @@ TOOLS = frozenset(
     "Read Bash Edit Write Glob Grep Agent Skill WebFetch WebSearch "
     "Task TodoWrite NotebookEdit Ask Browser".split()
 )
+# Only explicit tool events indicate an interactive question. A quiet session
+# or an idle notification is not evidence of a pending choice.
+QUESTION_TOOLS = {
+    "workbuddy": {"AskUserQuestion", "ask_user_question", "AskFollowupQuestion",
+                  "ask_followup_question", "AskUserForStructuredInput"},
+    "claude": {"AskUserQuestion"},
+    "codex": {"request_user_input"},
+}
 ANTIGRAVITY_TOOL_MAP = {
     "run_command": "Bash",
     "read_file": "Read",
@@ -124,7 +132,7 @@ def project(agent, raw, event_override=None):
     if agent == "antigravity":
         event = event_override or raw.get("hookEventName") or raw.get("hook_event_name")
         sid = raw.get("conversationId") or raw.get("session_id")
-        if event not in EVENTS or not isinstance(sid, str) or not sid:
+        if not isinstance(event, str) or event not in EVENTS or not isinstance(sid, str) or not sid:
             return None
         tool_call = raw.get("toolCall")
         raw_tool = tool_call.get("name") if isinstance(tool_call, dict) else raw.get("tool_name")
@@ -155,7 +163,7 @@ def project(agent, raw, event_override=None):
     sid = raw.get("session_id")
     if agent == "codex" and raw.get("type") == "agent-turn-complete":
         event, sid = "agent-turn-complete", raw.get("thread-id")
-    elif event not in EVENTS:
+    elif not isinstance(event, str) or event not in EVENTS:
         return None
     if not isinstance(sid, str) or not sid:
         return None
@@ -167,6 +175,12 @@ def project(agent, raw, event_override=None):
         error |= (response.get("is_error") is True or response.get("isError") is True
                   or any(type(response.get(k)) is int and response[k] != 0 for k in ("exit_code", "exitCode")))
     tool = raw.get("tool_name")
+    if not isinstance(tool, str):
+        tool = ""
+    if tool in QUESTION_TOOLS.get(agent, ()):
+        tool = "Ask"
+        if event == "PreToolUse":
+            event = "PermissionRequest"
     return dict(agent=agent, event=event, tool_name=tool if tool in TOOLS else ("Other" if tool else ""),
                 session_hash=hashlib.sha256(sid.encode()).hexdigest()[:12], is_error=error, ts=time.time_ns()//1_000_000)
 

@@ -37,14 +37,16 @@
       <div class="drawer-head">
         <strong class="conn-title">接入 AI Agent</strong>
         <div class="drawer-actions">
-          <button type="button" id="conn-uninstall" class="pill-btn">全部卸载</button>
+          <button type="button" id="conn-uninstall" class="pill-btn" disabled>全部卸载</button>
           <button type="button" id="close-conn" class="pill-btn" aria-label="关闭接入面板">收起</button>
         </div>
       </div>
       <div id="conn-bundle-warn" class="conn-banner" hidden role="alert"></div>
       <div id="conn-list"></div>
       <div id="conn-note-bar" class="conn-note-bar">
-        <p id="conn-note" class="conn-note"></p>
+        <p id="conn-note" class="conn-note" role="status"></p>
+        <button type="button" id="conn-cancel" class="pill-btn conn-btn" hidden>取消</button>
+        <button type="button" id="conn-confirm" class="pill-btn conn-btn" aria-describedby="conn-note" hidden></button>
         <button type="button" id="conn-note-dismiss" class="conn-note-dismiss" hidden aria-label="关闭提示">×</button>
       </div>
     </aside>

@@ -1,0 +1,98 @@
+{
+  "run": "rc-20261212-105959-221934",
+  "passed": true,
+  "checks": [
+    {
+      "check": "frontend",
+      "summary": "pass 17"
+    },
+    {
+      "check": "renderer",
+      "summary": "Tests  220 passed"
+    },
+    {
+      "check": "native failure injection",
+      "summary": "Ran 4 tests"
+    },
+    {
+      "check": "ejected copy, arm64, strict signature, resources and licenses",
+      "version": "1.0.5",
+      "licenses": 5
+    },
+    {
+      "check": "Python regression (packaged interpreter)",
+      "summary": "Ran 100 tests"
+    },
+    {
+      "check": "isolated native self-check",
+      "window": {
+        "transparent": "true",
+        "spaces": "true",
+        "floating": "true",
+        "visible": "true",
+        "unobscured": "true",
+        "anotherAppActive": "true",
+        "hitRects": "4"
+      },
+      "page": {
+        "bridge": "true",
+        "state": "COLONY",
+        "canvas": true,
+        "agents": {
+          "workbuddy": "idle",
+          "claude": "idle",
+          "codex": "idle",
+          "antigravity": "idle"
+        },
+        "width": 547,
+        "height": 230,
+        "frames": {
+          "samples": 176,
+          "median_ms": 17,
+          "p95_ms": 18
+        },
+        "graphics": {
+          "calls": 640,
+          "pets": {
+            "workbuddy": 39,
+            "claude": 45,
+            "codex": 16,
+            "antigravity": 28
+          },
+          "backend": "Apple GPU"
+        }
+      }
+    },
+    {
+      "check": "packaged WebKit panels and confirmation controls",
+      "summary": "WKWebView steps=9 heights=[267, 215, 219, 215, 219, 215, 219, 215, 219, 215] pets=4 costumes=24 rows=4"
+    },
+    {
+      "check": "packaged helper, synthetic questions, resume, stop, full removal",
+      "events": {
+        "workbuddy": 3,
+        "claude": 3,
+        "codex": 3,
+        "antigravity": 3
+      }
+    },
+    {
+      "check": "three isolated launches, lost custom path blocked, restored path removed"
+    },
+    {
+      "check": "bridge exit cleanup and post-run signature"
+    },
+    {
+      "check": "unchanged inputs and DMG",
+      "files": 121
+    }
+  ],
+  "base_commit": "983abd209163add3d58f187aca1daf5ef7a63333",
+  "macOS": "26.5",
+  "scope": "Local tests only. No notarization, clean OS, live agent chats or multi-display sign-off.",
+  "node": "22.22.2",
+  "inputs_sha256": "c75b6dc501284bd7c3fa93ef820f2a1eda6db0c150ee8ada941d8d056557b0cb",
+  "file": "OpenBotAvatar-1.0.5-rc.1-arm64.dmg",
+  "sha256": "b99c99c3851507e1d0d6294b9c3e04b50ec281071c535021af813aff6fc9aff4",
+  "bytes": 16988523
+}
