@@ -1,0 +1,53 @@
+{
+  "release": "v1.0.5",
+  "date": "2026-12-14",
+  "host": "Apple M5",
+  "macOS": "26.5",
+  "dmg_filename": "OpenBotAvatar-1.0.5-arm64.dmg",
+  "dmg_sha256": "9404db620f5bec130aab62214fc8a2d17bcc3577a6e0f65de155da6f2ebe7e0c",
+  "bytes": 16988265,
+  "hdiutil_verify": true,
+  "ad_hoc_codesign_strict_verified": true,
+  "bundle_version": "1.0.5",
+  "bundled_licenses_byte_exact": [
+    "LICENSE",
+    "UPSTREAM-MIT-LICENSE",
+    "UPSTREAM-CORE-MIT-LICENSE",
+    "CPYTHON-PSF-LICENSE.txt",
+    "THIRD-PARTY-NOTICES.txt"
+  ],
+  "packaged_python_regression": {
+    "passed": 100,
+    "total": 100
+  },
+  "rc1_full_pipeline_evidence": "docs/evidence/release-1.0.5-rc.1-verification.json",
+  "rc1_pipeline_summary": {
+    "python_regression": "100/100",
+    "frontend_tests": "17/17",
+    "upstream_renderer": "220/220",
+    "native_failure_injection": "4/4",
+    "total_automated": "341/341",
+    "wkwebview_steps": 9,
+    "apple_gpu_calls": 640,
+    "frame_median_ms": 17,
+    "frame_p95_ms": 18
+  },
+  "live_dogfood_m5_2026_12_14": {
+    "installed_to": "/Applications/OpenBotAvatar.app",
+    "partial_completion_verified": [
+      "WorkBuddy (~/.codebuddy/settings.json added while preserving ~/.workbuddy/settings.json)",
+      "Antigravity (2 additional T3 provider dirs added while preserving ~/.gemini/config/hooks.json and third-party orca-status hook)"
+    ],
+    "live_events_observed": {
+      "workbuddy": 7,
+      "codex": 56,
+      "antigravity": 10
+    },
+    "workbuddy_live_reply_and_turn_end_confirmed": true
+  },
+  "not_exercised": [
+    "Apple Notarization (ad-hoc signed only)",
+    "Intel Mac (unsupported by design)",
+    "Fresh macOS user environment without dev tools"
+  ]
+}
